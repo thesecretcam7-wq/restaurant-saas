@@ -1855,21 +1855,8 @@ export function POSTerminal({
       const loggedStaff = getLoggedStaffFromBrowser(tenantId);
       const closingStaffId = selectedStaffId || loggedStaff.staffId;
       const closingStaffName = selectedStaffName || loggedStaff.staffName || 'Sin asignar';
-      const latestStats = cashClosingMode === 'pending'
-        ? await fetchPendingCashClosingStats(tenantId)
-        : await fetchCurrentCashClosingStats(tenantId);
-
-      if (!latestStats) {
-        setShowCashClosing(false);
-        setCashClosingStats(null);
-        setCashClosingMode(null);
-        setPendingCashClosingStats(null);
-        setToast({ message: 'No hay ventas pendientes para cerrar', type: 'success' });
-        return;
-      }
-
-      setCashClosingStats(latestStats);
-
+      // The POST recalculates the cut under tenant authorization and returns
+      // its authoritative stats. A preceding GET duplicated those same reads.
       const { closing, stats: savedStats } = await saveCashClosingViaApi({
         tenantId,
         mode: cashClosingMode || 'current',
