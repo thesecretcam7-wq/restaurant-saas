@@ -3,7 +3,7 @@ import type { MenuItem } from '@/lib/types'
 import { formatPriceWithCurrency } from '@/lib/currency'
 import { translate, type Locale } from '@/lib/i18n'
 import LanguageSwitcher from '@/components/LanguageSwitcher'
-import QrCategoryNav from './QrCategoryNav'
+import QrMenuSections from './QrMenuSections'
 import styles from './QrMenuView.module.css'
 
 export type QrTopping = { id: string; menu_item_id: string; name: string; price: number }
@@ -35,9 +35,6 @@ export default function QrMenuView({ restaurantName, logoUrl, heroImageUrl, ligh
   const extras = new Map<string, QrTopping[]>()
   toppings.forEach(topping => extras.set(topping.menu_item_id, [...(extras.get(topping.menu_item_id) || []), topping]))
   const cover = heroImageUrl || featured.find(item => item.image_url)?.image_url || items.find(item => item.image_url)?.image_url
-  const colors = light
-    ? { ink: '#29271f', paper: '#f8f6f0', line: '#d8d1c1' }
-    : { ink: '#f3eee2', paper: '#171c19', line: '#41473e' }
 
   const renderItem = (item: MenuItem, spotlight = false) => (
     <article key={item.id} className={`${styles.dish} ${spotlight ? styles.spotlight : ''}`}>
@@ -88,31 +85,23 @@ export default function QrMenuView({ restaurantName, logoUrl, heroImageUrl, ligh
         </div>}
       </section>
 
-      {(sections.length > 0 || featured.length > 0) && <div className={styles.categoryBar}>
-        <QrCategoryNav categories={sections} showFeatured={featured.length > 0} featuredLabel={tr('qr.selection')}
-          activeColor={colors.ink} activeTextColor={colors.paper} inactiveColor="transparent"
-          inactiveTextColor={colors.ink} borderColor={colors.line} className={styles.categoryNav} ariaLabel={tr('qr.sections')} />
-      </div>}
-
-      <div id="carta-contenido" className={styles.content}>
-        {featured.length > 0 && <section id="destacados" className={styles.section} aria-labelledby="titulo-destacados">
+      <QrMenuSections label={tr('qr.sections')} sections={[
+        ...(featured.length > 0 ? [{ id: 'destacados', label: tr('qr.selection'), content: <section id="destacados" className={styles.section} aria-labelledby="titulo-destacados">
           <div className={styles.sectionHeading}>
             <div><p className={styles.eyebrow}>{tr('qr.recommended')}</p><h2 id="titulo-destacados">{tr('qr.selection')}</h2></div>
             <span className={styles.sectionOrnament} aria-hidden="true">✧</span>
           </div>
           <div className={styles.featuredTrack}>{featured.map(item => renderItem(item, true))}</div>
-        </section>}
+        </section> }] : []),
 
-        {sections.map((section, index) => <section id={`cat-${section.id}`} key={section.id} className={styles.section} aria-labelledby={`titulo-${section.id}`}>
+        ...sections.map((section, index) => ({ id: section.id, label: section.name, content: <section id={`cat-${section.id}`} key={section.id} className={styles.section} aria-labelledby={`titulo-${section.id}`}>
           <div className={styles.sectionHeading}>
             <div className={styles.sectionTitle}><span className={styles.sectionNumber} aria-hidden="true">{String(index + 1).padStart(2, '0')}</span><h2 id={`titulo-${section.id}`}>{section.name}</h2></div>
             <span className={styles.sectionOrnament} aria-hidden="true">✧</span>
           </div>
           <div className={styles.dishList}>{section.items.map(item => renderItem(item))}</div>
-        </section>)}
-
-        {items.length === 0 && <div className={styles.empty}><span aria-hidden="true">✧</span><h2>{tr('qr.empty')}</h2><p>{tr('qr.emptyHelp')}</p></div>}
-      </div>
+        </section> })),
+      ]} empty={<div className={styles.empty}><span aria-hidden="true">✧</span><h2>{tr('qr.empty')}</h2><p>{tr('qr.emptyHelp')}</p></div>} />
 
       <footer className={styles.footer}>
         <span className={styles.footerMark} aria-hidden="true">✧</span>

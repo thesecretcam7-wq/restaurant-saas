@@ -11,8 +11,10 @@ tienda de pedidos para cambiar su aspecto.
   dorados, respetando la preferencia de tema claro u oscuro de cada negocio.
 - Identidad del restaurante y fotos ya configuradas; sin imágenes ni reseñas
   inventadas. La carta sin fotografías sigue siendo una carta de texto legible.
-- Categorías persistentes con estado accesible; desplazamiento horizontal de
-  las categorías sin mover verticalmente la página al cambiar la selección.
+- Cada categoría es un botón: solo se muestra su contenido, sin una lista
+  completa de todas las secciones. Pestañas accesibles con flechas de teclado,
+  Home y End; encabezado y selector de categoría permanecen visibles. El cambio
+  de categoría es local y no consulta Supabase.
 - Nombres y descripciones completos, precios separados de las fotos,
   selección de destacados y opciones desplegables con todos los adicionales.
 - Etiquetas en los cinco idiomas disponibles. Sin fuentes remotas, librerías

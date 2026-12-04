@@ -16,8 +16,6 @@ interface QrCategoryNavProps {
   inactiveColor: string
   inactiveTextColor: string
   borderColor: string
-  className?: string
-  ariaLabel?: string
 }
 
 export default function QrCategoryNav({
@@ -29,8 +27,6 @@ export default function QrCategoryNav({
   inactiveColor,
   inactiveTextColor,
   borderColor,
-  className = '',
-  ariaLabel,
 }: QrCategoryNavProps) {
   const [activeId, setActiveId] = useState(showFeatured ? 'destacados' : categories[0]?.id || '')
   const navRef = useRef<HTMLElement | null>(null)
@@ -100,11 +96,7 @@ export default function QrCategoryNav({
 
   useEffect(() => {
     const activeChip = navRef.current?.querySelector(`[data-chip-id="${activeId}"]`) as HTMLElement | null
-    const nav = navRef.current
-    if (nav && activeChip) nav.scrollTo({
-      left: activeChip.offsetLeft - nav.offsetLeft - (nav.clientWidth - activeChip.clientWidth) / 2,
-      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
-    })
+    activeChip?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' })
   }, [activeId])
 
   const chipStyle = (id: string) => {
@@ -117,12 +109,11 @@ export default function QrCategoryNav({
   }
 
   return (
-    <nav ref={navRef} aria-label={ariaLabel} className={`mx-auto flex max-w-3xl snap-x gap-2 overflow-x-auto px-3 pb-3 scrollbar-hide sm:px-4 ${className}`}>
+    <nav ref={navRef} className="mx-auto flex max-w-3xl snap-x gap-2 overflow-x-auto px-3 pb-3 scrollbar-hide sm:px-4">
       {showFeatured && (
         <a
           data-chip-id="destacados"
           href="#destacados"
-          aria-current={activeId === 'destacados' ? 'location' : undefined}
           onClick={() => setActiveId('destacados')}
           className="h-10 flex-shrink-0 snap-start rounded-full border px-4 py-2.5 text-xs font-black shadow-sm transition active:scale-[0.98] sm:px-5"
           style={chipStyle('destacados')}
@@ -135,7 +126,6 @@ export default function QrCategoryNav({
           key={category.id}
           data-chip-id={category.id}
           href={`#cat-${category.id}`}
-          aria-current={activeId === category.id ? 'location' : undefined}
           onClick={() => setActiveId(category.id)}
           className="h-10 flex-shrink-0 snap-start rounded-full border px-4 py-2.5 text-xs font-black shadow-sm transition active:scale-[0.98] sm:px-5"
           style={chipStyle(category.id)}
