@@ -208,6 +208,19 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
 
     const access = await requireTenantAccess(existingOrder.tenant_id, { staffRoles: ['admin', 'cajero', 'camarero', 'cocinero'] })
 
+    // Older TPVs identify table edits through the reason. Keep that protection
+    // while those clients update; explicit receipt corrections use a different path.
+    const isTableCartEdit = body.table_cart_edit === true || [edit_reason, cancel_reason].some(
+      reason => typeof reason === 'string' && /^Mesa \d+: (cuenta actualizada desde carrito TPV|productos quitados desde TPV)$/.test(reason)
+    )
+    const tableEditConflict = () => NextResponse.json({
+      error: 'La cuenta ya se ha cobrado o ha cambiado. Vuelve a cargar la mesa; el recibo cobrado se conserva.',
+      code: 'TABLE_ACCOUNT_CHANGED',
+    }, { status: 409 })
+    if (isTableCartEdit && (existingOrder.payment_status === 'paid' || payment_status === 'paid' || existingOrder.status === 'cancelled')) {
+      return tableEditConflict()
+    }
+
     const updateData: Record<string, any> = { updated_at: new Date().toISOString() }
     const previousPaymentMethod = normalizePaymentMethod(existingOrder.payment_method) || existingOrder.payment_method || null
     const paymentMethodChanged = Boolean(
@@ -326,12 +339,13 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       }
     }
 
-    const updateOrder = (payload: Record<string, any>) => supabase
-      .from('orders')
-      .update(payload)
-      .eq('id', orderId)
-      .select()
-      .single()
+    const updateOrder = (payload: Record<string, any>) => {
+      let query = supabase.from('orders').update(payload)
+        .eq('id', orderId).eq('tenant_id', existingOrder.tenant_id)
+      // Check in the UPDATE as well: payment can finish after the initial read.
+      if (isTableCartEdit) query = query.or('payment_status.is.null,payment_status.eq.pending').neq('status', 'cancelled')
+      return query.select().maybeSingle()
+    }
 
     let updateResult = await updateOrder(updateData)
     if (updateResult.error && isMissingPaymentBreakdownColumn(updateResult.error)) {
@@ -344,6 +358,10 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
 
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 500 })
+    }
+    if (!order) {
+      if (isTableCartEdit) return tableEditConflict()
+      return NextResponse.json({ error: 'Order not found' }, { status: 404 })
     }
 
     if (payment_status === 'paid' && order.payment_status === 'paid') {

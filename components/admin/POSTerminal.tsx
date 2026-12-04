@@ -3083,6 +3083,7 @@ export function POSTerminal({
   }
 
   async function syncLoadedTableCart(nextCart: CartItem[], successMessage: string, persistedState?: typeof latestTableSyncStateRef.current) {
+    if (paymentInFlightRef.current) return;
     const tableSyncVersion = tableCartSyncVersionRef.current;
     const tableSyncState = persistedState || latestTableSyncStateRef.current;
     let queuedSyncSource = tableSyncState;
@@ -3240,6 +3241,7 @@ export function POSTerminal({
             status: isEmptyOrder ? 'cancelled' : originalOrder.status,
             cancel_reason: isEmptyOrder ? `Mesa ${activeSelectedTableNumber}: productos quitados desde TPV` : undefined,
             edit_reason: `Mesa ${activeSelectedTableNumber}: cuenta actualizada desde carrito TPV`,
+            table_cart_edit: true,
           }),
         });
 
