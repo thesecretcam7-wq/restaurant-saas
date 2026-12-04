@@ -7,8 +7,9 @@ restaurante, disponibilidad, orden, precios y moneda. La presentación se separa
 en `QrMenuView`, con CSS Modules limitado a la carta. No se toca el TPV ni la
 tienda de pedidos para cambiar su aspecto.
 
-- Composición editorial, serif en títulos, paleta marfil/carbón y detalles
-  dorados, respetando la preferencia de tema claro u oscuro de cada negocio.
+- Dirección final moderna y juvenil: tipografía sans serif de mayor peso,
+  blanco mineral, carbón y acentos lima suave. Tarjetas redondeadas, precios
+  claros y controles táctiles; respeta el tema claro u oscuro de cada negocio.
 - Identidad del restaurante y fotos ya configuradas; sin imágenes ni reseñas
   inventadas. La carta sin fotografías sigue siendo una carta de texto legible.
 - Cada categoría es un botón: solo se muestra su contenido, sin una lista

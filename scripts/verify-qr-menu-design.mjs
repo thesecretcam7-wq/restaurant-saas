@@ -46,7 +46,7 @@ try {
     const top = await page.locator('#cat-bebidas').evaluate(el => el.getBoundingClientRect().top)
     assert(top >= 125, 'Section title must not be hidden by sticky navigation')
     assert.equal(await page.locator('header').evaluate(el => el.getBoundingClientRect().top), 0, 'Restaurant header stays visible')
-    assert(await navigation.evaluate(el => el.getBoundingClientRect().top >= 68 && el.getBoundingClientRect().top <= 90), 'Categories stay below the header')
+    assert(await navigation.evaluate(el => el.getBoundingClientRect().top >= document.querySelector('header').getBoundingClientRect().bottom - 1 && el.getBoundingClientRect().top < innerHeight), 'Categories stay visible below the header, including short categories')
     await navigation.getByRole('tab', { name: 'Especialidades de la casa', exact: true }).click()
     await page.locator('#cat-especialidades').waitFor()
     assert.equal(await page.locator('article').count(), 1)

@@ -77,11 +77,9 @@ export default function QrMenuView({ restaurantName, logoUrl, heroImageUrl, ligh
           <h1>{restaurantName}</h1>
           <p className={styles.heroSubtitle}>{tr('qr.welcome')}</p>
           <a href="#carta-contenido" className={styles.explore}>{tr('qr.explore')} <span aria-hidden="true">↓</span></a>
-          <div className={styles.heroSignature}><span aria-hidden="true">✧</span><span>{tr('qr.tableMenu')}</span><span aria-hidden="true">✧</span></div>
         </div>
         {cover && <div className={styles.heroPhoto}>
           <Image src={cover} alt="" fill priority sizes="(max-width: 700px) 100vw, 55vw" className={styles.photo} />
-          <span className={styles.photoCorner} aria-hidden="true" />
         </div>}
       </section>
 
@@ -89,22 +87,22 @@ export default function QrMenuView({ restaurantName, logoUrl, heroImageUrl, ligh
         ...(featured.length > 0 ? [{ id: 'destacados', label: tr('qr.selection'), content: <section id="destacados" className={styles.section} aria-labelledby="titulo-destacados">
           <div className={styles.sectionHeading}>
             <div><p className={styles.eyebrow}>{tr('qr.recommended')}</p><h2 id="titulo-destacados">{tr('qr.selection')}</h2></div>
-            <span className={styles.sectionOrnament} aria-hidden="true">✧</span>
+            <span className={styles.sectionCount}>{featured.length}</span>
           </div>
           <div className={styles.featuredTrack}>{featured.map(item => renderItem(item, true))}</div>
         </section> }] : []),
 
-        ...sections.map((section, index) => ({ id: section.id, label: section.name, content: <section id={`cat-${section.id}`} key={section.id} className={styles.section} aria-labelledby={`titulo-${section.id}`}>
+        ...sections.map((section) => ({ id: section.id, label: section.name, content: <section id={`cat-${section.id}`} key={section.id} className={styles.section} aria-labelledby={`titulo-${section.id}`}>
           <div className={styles.sectionHeading}>
-            <div className={styles.sectionTitle}><span className={styles.sectionNumber} aria-hidden="true">{String(index + 1).padStart(2, '0')}</span><h2 id={`titulo-${section.id}`}>{section.name}</h2></div>
-            <span className={styles.sectionOrnament} aria-hidden="true">✧</span>
+            <div className={styles.sectionTitle}><h2 id={`titulo-${section.id}`}>{section.name}</h2></div>
+            <span className={styles.sectionCount}>{section.items.length}</span>
           </div>
           <div className={styles.dishList}>{section.items.map(item => renderItem(item))}</div>
         </section> })),
-      ]} empty={<div className={styles.empty}><span aria-hidden="true">✧</span><h2>{tr('qr.empty')}</h2><p>{tr('qr.emptyHelp')}</p></div>} />
+      ]} empty={<div className={styles.empty}><span aria-hidden="true">↗</span><h2>{tr('qr.empty')}</h2><p>{tr('qr.emptyHelp')}</p></div>} />
 
       <footer className={styles.footer}>
-        <span className={styles.footerMark} aria-hidden="true">✧</span>
+        <span className={styles.footerMark} aria-hidden="true">{restaurantName.charAt(0)}</span>
         <p>{restaurantName}</p>
         <span className={styles.eyebrow}>{tr('qr.thankYou')}</span>
         <a href="#inicio">{tr('qr.backToTop')} ↑</a>
