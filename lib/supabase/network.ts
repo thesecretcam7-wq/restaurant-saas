@@ -1,5 +1,6 @@
 import type { SupabaseClient, User } from '@supabase/supabase-js'
 import { createDatabaseFetch } from './database-network'
+import { reportSupabaseFailure } from './diagnostics'
 
 const AUTH_TIMEOUT_MS = 8_000
 const AUTH_COOLDOWN_MS = 60_000
@@ -51,10 +52,12 @@ export function createSupabaseFetch(fetcher: typeof fetch = (...args) => fetch(.
     if (callerSignal?.aborted) abort()
     else callerSignal?.addEventListener('abort', abort, { once: true })
     const timeout = setTimeout(abort, AUTH_TIMEOUT_MS)
+    const started = Date.now()
 
     try {
       const response = await fetcher(input, { ...init, signal: controller.signal })
       if (response.status === 429 || response.status >= 500) {
+        reportSupabaseFailure({ service: 'auth', kind: 'http', status: response.status, elapsedMs: Date.now() - started, requestId: response.headers.get('sb-request-id') })
         void response.body?.cancel().catch(() => {})
         if (isSessionRequest) blockedUntil.set(url.origin, Date.now() + AUTH_COOLDOWN_MS)
         return unavailable()
@@ -64,6 +67,7 @@ export function createSupabaseFetch(fetcher: typeof fetch = (...args) => fetch(.
       return new Response(body.byteLength ? body : null, { status: response.status, statusText: response.statusText, headers: response.headers })
     } catch (error) {
       if (callerSignal?.aborted) throw error
+      reportSupabaseFailure({ service: 'auth', kind: controller.signal.aborted ? 'timeout' : 'network', elapsedMs: Date.now() - started })
       // Explicit password attempts stay independent from background refresh cooldowns.
       if (isSessionRequest) blockedUntil.set(url.origin, Date.now() + AUTH_COOLDOWN_MS)
       return unavailable()

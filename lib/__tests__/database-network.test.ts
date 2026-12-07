@@ -1,11 +1,33 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createClient } from '@supabase/supabase-js'
 import { createDatabaseFetch } from '../supabase/database-network'
+import * as diagnostics from '../supabase/diagnostics'
 
 const url = 'https://project.supabase.co/rest/v1/orders'
-afterEach(()=>{vi.useRealTimers();vi.unstubAllGlobals()})
+afterEach(()=>{vi.useRealTimers();vi.unstubAllGlobals();vi.restoreAllMocks()})
 
 describe('database read protection',()=>{
+  it('preserves the original server error while recording its code without the query or body', async () => {
+    const report = vi.spyOn(diagnostics, 'reportSupabaseFailure').mockImplementation(() => {})
+    const payload = { code: '57014', message: 'private SQL and customer data' }
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async () => Response.json(payload, { status: 500 }))
+    const response = await createDatabaseFetch(fetcher)(url + '?tenant_id=secret')
+    expect(await response.json()).toEqual(payload)
+    expect(response.status).toBe(500)
+    expect(report).toHaveBeenCalledWith({ service: 'rest', kind: 'http', status: 500, code: '57014', elapsedMs: expect.any(Number), requestId: null })
+    expect(fetcher).toHaveBeenCalledTimes(1)
+  })
+
+  it('records an upstream failure once rather than logging the SDK retries answered locally', async () => {
+    const report = vi.spyOn(diagnostics, 'reportSupabaseFailure').mockImplementation(() => {})
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async () => new Response(null, { status: 504, headers: { 'sb-request-id': '01234567-abcd-4567-89ab-0123456789ab' } }))
+    const guarded = createDatabaseFetch(fetcher)
+    for (let i = 0; i < 10; i++) expect((await guarded(url)).status).toBe(503)
+    expect(report).toHaveBeenCalledTimes(1)
+    expect(report).toHaveBeenCalledWith({ service: 'rest', kind: 'http', status: 504, elapsedMs: expect.any(Number), requestId: '01234567-abcd-4567-89ab-0123456789ab' })
+    expect(fetcher).toHaveBeenCalledTimes(1)
+  })
+
   it('contains real SDK read retries locally when the database fails',async()=>{
     const fetcher=vi.fn<typeof fetch>().mockImplementation(async()=>Response.json({message:'Down'},{status:503}))
     const client=createClient('https://project.supabase.co','fixture',{auth:{persistSession:false,autoRefreshToken:false},global:{fetch:createDatabaseFetch(fetcher)}})

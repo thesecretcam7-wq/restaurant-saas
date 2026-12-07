@@ -1,3 +1,5 @@
+import { databaseErrorCode, reportSupabaseFailure } from './diagnostics'
+
 const READ_TIMEOUT_MS = 8_000
 const RECOVERY_DELAY_MS = 15_000
 const TRANSIENT_STATUSES = new Set([429, 502, 503, 504, 520, 521, 522, 523, 524])
@@ -28,15 +30,18 @@ export function createDatabaseFetch(fetcher: typeof fetch = (...args) => fetch(.
     const abort = () => controller.abort()
     callerSignal?.addEventListener('abort', abort, { once: true })
     const timeout = setTimeout(abort, READ_TIMEOUT_MS)
+    const started = Date.now()
     try {
       const response = await fetcher(input, { ...init, signal: controller.signal })
       if (TRANSIENT_STATUSES.has(response.status)) {
+        reportSupabaseFailure({ service: 'rest', kind: 'http', status: response.status, elapsedMs: Date.now() - started, requestId: response.headers.get('sb-request-id') })
         void response.body?.cancel().catch(() => {})
         states.set(url.origin, { blockedUntil: Date.now() + RECOVERY_DELAY_MS, probing: false })
         return unavailable()
       }
       // The timeout also covers a response stalled after receiving its headers.
       const body = await response.arrayBuffer()
+      if (response.status >= 500) reportSupabaseFailure({ service: 'rest', kind: 'http', status: response.status, code: databaseErrorCode(body), elapsedMs: Date.now() - started, requestId: response.headers.get('sb-request-id') })
       if (state && states.get(url.origin) === state) states.delete(url.origin)
       return new Response(body.byteLength ? body : null, { status: response.status, statusText: response.statusText, headers: response.headers })
     } catch (error) {
@@ -44,6 +49,7 @@ export function createDatabaseFetch(fetcher: typeof fetch = (...args) => fetch(.
         if (state) state.probing = false
         throw error
       }
+      reportSupabaseFailure({ service: 'rest', kind: controller.signal.aborted ? 'timeout' : 'network', elapsedMs: Date.now() - started })
       states.set(url.origin, { blockedUntil: Date.now() + RECOVERY_DELAY_MS, probing: false })
       return unavailable()
     } finally {
