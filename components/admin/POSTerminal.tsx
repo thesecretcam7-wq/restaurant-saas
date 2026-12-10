@@ -30,6 +30,8 @@ import { useWakeLock } from '@/lib/hooks/useWakeLock';
 import { reconcileSavedDineInOrder, uniqueDineInOrders } from '@/lib/pos-dine-in-orders';
 import { getPOSCartLineKey, getPOSItemQuantities, getPOSTableItemKey as getOrderItemKey, mergePOSTableOrdersToCart as mergeOrdersToCart, takePOSItemQuantities } from '@/lib/pos-table-items';
 import { canReachPOSCloud, fetchPOSBootstrapWithTimeout } from '@/lib/pos-cloud-connectivity';
+import { getClosingRequestId, confirmClosingRequest } from '@/lib/pos-closing-request';
+import { createDeferredVisibleRefresh } from '@/lib/deferred-visible-refresh';
 import { createPOSBackgroundRetry } from '@/lib/pos-background-retry';
 import { fetchPOSPayment, fetchPOSSecurityToken, POSPaymentConfirmationError } from '@/lib/pos-payment-request';
 import { getPreviousPOSSaleDate } from '@/lib/pos-business-date';
@@ -307,13 +309,14 @@ async function fetchCurrentCashClosingStats(tenantId: string): Promise<CashClosi
 }
 
 async function saveCashClosingViaApi(args: {
+  requestId: string;
   tenantId: string;
   mode: CashClosingMode;
   staffId: string | null;
   staffName: string;
   actualCashCount: number;
   notes: string;
-}): Promise<{ closing: any; stats: CashClosingStats }> {
+}): Promise<{ closing: any; stats: CashClosingStats; replayed?: boolean }> {
   const response = await fetch('/api/pos/cash-closing', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -327,7 +330,8 @@ async function saveCashClosingViaApi(args: {
     throw new Error(payload.error || 'No se pudo guardar el cierre de caja');
   }
 
-  return { closing: payload.closing, stats: payload.stats };
+  if (!payload.closing?.id || !payload.stats) throw new Error('No se pudo confirmar el cierre. Reintenta para recuperar su confirmación.');
+  return { closing: payload.closing, stats: payload.stats, replayed: payload.replayed === true };
 }
 
 async function saveBillPaymentViaApi(args: {
@@ -1209,10 +1213,8 @@ export function POSTerminal({
   }, [isOnline, supabase, tenantId]);
 
   useEffect(() => {
-    const refreshWhenVisible = () => {
-      if (document.visibilityState !== 'visible') return;
-      void refreshPendingCashClosing();
-    };
+    const deferred = createDeferredVisibleRefresh(() => { void refreshPendingCashClosing(); }, 1000);
+    const refreshWhenVisible = deferred.schedule;
 
     void refreshPendingCashClosing();
     const polling = window.setInterval(refreshWhenVisible, CASH_CLOSING_REFRESH_FALLBACK_MS);
@@ -1220,6 +1222,7 @@ export function POSTerminal({
     window.addEventListener('focus', refreshWhenVisible);
 
     return () => {
+      deferred.cancel();
       window.clearInterval(polling);
       document.removeEventListener('visibilitychange', refreshWhenVisible);
       window.removeEventListener('focus', refreshWhenVisible);
@@ -1253,10 +1256,8 @@ export function POSTerminal({
       if (document.visibilityState !== 'visible') return;
       void refreshOpenCashClosingStats();
     };
-    const refreshWhenVisible = () => {
-      if (document.visibilityState !== 'visible') return;
-      refreshVisibleClosing();
-    };
+    const deferred = createDeferredVisibleRefresh(refreshVisibleClosing, 1200);
+    const refreshWhenVisible = deferred.schedule;
 
     const subscription = supabase
       .channel(`cash-closing-orders:${tenantId}`)
@@ -1282,6 +1283,7 @@ export function POSTerminal({
     window.addEventListener('focus', refreshWhenVisible);
 
     return () => {
+      deferred.cancel();
       window.clearInterval(polling);
       document.removeEventListener('visibilitychange', refreshWhenVisible);
       window.removeEventListener('focus', refreshWhenVisible);
@@ -1442,11 +1444,12 @@ export function POSTerminal({
       }, 250);
     };
 
-    const refreshWhenVisible = () => {
+    const deferred = createDeferredVisibleRefresh(() => {
       if (document.visibilityState !== 'visible') return;
       if (Date.now() - lastBootstrapSuccessAtRef.current < 30_000) return;
       scheduleMenuRefresh();
-    };
+    }, 1500);
+    const refreshWhenVisible = deferred.schedule;
 
     const subscription = supabase
       .channel(`pos-menu-refresh:${tenantId}`)
@@ -1471,6 +1474,7 @@ export function POSTerminal({
     document.addEventListener('visibilitychange', refreshWhenVisible);
 
     return () => {
+      deferred.cancel();
       window.clearInterval(polling);
       if (refreshTimer) window.clearTimeout(refreshTimer);
       window.removeEventListener('focus', refreshWhenVisible);
@@ -1857,21 +1861,25 @@ export function POSTerminal({
       const closingStaffName = selectedStaffName || loggedStaff.staffName || 'Sin asignar';
       // The POST recalculates the cut under tenant authorization and returns
       // its authoritative stats. A preceding GET duplicated those same reads.
-      const { closing, stats: savedStats } = await saveCashClosingViaApi({
+      const mode = cashClosingMode || 'current';
+      const requestId = getClosingRequestId(localStorage, tenantId, mode);
+      const { closing, stats: savedStats, replayed } = await saveCashClosingViaApi({
+        requestId,
         tenantId,
-        mode: cashClosingMode || 'current',
+        mode,
         staffId: closingStaffId,
         staffName: closingStaffName,
         actualCashCount: actualCash,
         notes,
       });
+      confirmClosingRequest(localStorage, tenantId, mode, requestId);
 
       setCashClosingStats(savedStats);
 
       await getOfflineStorage().clearPOSCashClosing(tenantId).catch(() => console.warn('No se pudo limpiar la consulta local del corte guardado'));
       void fetchCurrentCashClosingStats(tenantId).catch(() => {});
 
-      setToast({ message: '✓ Caja cerrada exitosamente', type: 'success' });
+      setToast({ message: replayed ? '✓ Cierre ya guardado: se recuperó la confirmación original' : '✓ Caja cerrada exitosamente', type: 'success' });
       if (cashClosingMode === 'pending') {
         setPendingCashClosingStats(null);
       }
@@ -2462,7 +2470,8 @@ export function POSTerminal({
       fetchIncomingOrders();
       if (includeTables) fetchDineInOrders({ notify: true });
     };
-    const refreshWhenVisible = () => refreshOrdersWhenVisible(true);
+    const deferred = createDeferredVisibleRefresh(() => refreshOrdersWhenVisible(true), 350);
+    const refreshWhenVisible = deferred.schedule;
     const polling = window.setInterval(() => {
       const state = latestTableSyncStateRef.current;
       refreshOrdersWhenVisible(dineInPanelVisibleRef.current || state.selectedTableNumber !== null || state.billingOrderIds.length > 0);
@@ -2471,6 +2480,7 @@ export function POSTerminal({
     window.addEventListener('focus', refreshWhenVisible);
 
     return () => {
+      deferred.cancel();
       window.clearInterval(polling);
       document.removeEventListener('visibilitychange', refreshWhenVisible);
       window.removeEventListener('focus', refreshWhenVisible);

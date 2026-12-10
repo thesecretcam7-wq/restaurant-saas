@@ -1,13 +1,18 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { randomUUID } from 'node:crypto';
+import { createReadFlight } from '@/lib/server-read-flight';
 import { createServiceClient } from '@/lib/supabase/server';
 import { requireTenantAccess, tenantAuthErrorResponse } from '@/lib/tenant-api-auth';
 import {
   calculateCashClosingStatsByMode,
   saveCashClosingWithServiceClient,
+  findCashClosingConfirmation,
+  CashClosingConflictError,
   type CashClosingMode,
 } from '@/lib/cash-closing-server';
 
 export const maxDuration = 30;
+const readCut = createReadFlight();
 
 const CASH_CLOSING_OPERATION_TIMEOUT_MS = 20_000;
 
@@ -51,7 +56,7 @@ export async function GET(request: NextRequest) {
     );
 
     const supabase = createServiceClient();
-    const stats = await calculateCashClosingStatsByMode(supabase, tenantId, mode, request.signal);
+    const stats = await readCut(`cut:${tenantId}:${mode}`, signal => calculateCashClosingStatsByMode(supabase, tenantId, mode, signal), request.signal);
 
     return NextResponse.json({ stats, mode }, { headers: { 'Cache-Control': 'private, no-store' } });
   } catch (error) {
@@ -80,20 +85,25 @@ export async function POST(request: NextRequest) {
     if (!Number.isFinite(actualCashCount) || actualCashCount < 0) {
       return NextResponse.json({ error: 'Monto contado invalido' }, { status: 400 });
     }
+    const requestId = body.requestId === undefined ? randomUUID() : String(body.requestId);
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) {
+      return NextResponse.json({ error: 'Identificador de cierre inválido' }, { status: 400 });
+    }
 
     const access = await withCashClosingTimeout(
       requireTenantAccess(tenantId, { staffRoles: ['admin', 'cajero'] }),
       'La validación de acceso'
     );
     const supabase = createServiceClient();
+    const replay = await findCashClosingConfirmation(supabase, tenantId, requestId);
+    if (replay) return NextResponse.json(replay, { headers: { 'Cache-Control': 'private, no-store' } });
     const stats = await calculateCashClosingStatsByMode(supabase, tenantId, mode, request.signal);
 
     if (!stats) {
       return NextResponse.json({ error: 'No hay ventas pendientes para cerrar' }, { status: 409 });
     }
 
-    const closing = await withCashClosingTimeout(
-      saveCashClosingWithServiceClient(
+    const result = await saveCashClosingWithServiceClient(
         supabase,
         tenantId,
         cleanText(body.staffId, access.type === 'staff' ? access.staffId || '' : '') || null,
@@ -102,13 +112,14 @@ export async function POST(request: NextRequest) {
           ...stats,
           actualCashCount,
           notes: cleanText(body.notes),
-        }
-      ),
-      'El guardado del cierre de caja'
+        },
+        requestId,
+        { mode, actualCashCount, notes: cleanText(body.notes) }
     );
 
-    return NextResponse.json({ closing, stats, mode });
+    return NextResponse.json(result, { headers: { 'Cache-Control': 'private, no-store' } });
   } catch (error) {
+    if (error instanceof CashClosingConflictError) return NextResponse.json({ error: error.message }, { status: 409 });
     if (error instanceof Error && ['Unauthorized', 'Forbidden'].includes(error.message)) {
       return tenantAuthErrorResponse(error);
     }

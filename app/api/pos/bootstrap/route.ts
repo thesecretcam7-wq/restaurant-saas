@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServiceClient } from '@/lib/supabase/server';
 import { getPageConfig } from '@/lib/pageConfig';
+import { createReadFlight } from '@/lib/server-read-flight';
+const readBootstrap = createReadFlight();
 
 const POS_BOOTSTRAP_SERVER_TIMEOUT_MS = 5000;
 
@@ -17,6 +19,12 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: 'Missing tenantId' }, { status: 400 });
   }
 
+  try {
+    return (await readBootstrap('bootstrap:' + tenantId, signal => buildBootstrap(tenantId, signal), request.signal, POS_BOOTSTRAP_SERVER_TIMEOUT_MS)).clone();
+  } catch { return NextResponse.json({ error: 'Supabase timeout' }, { status: 504 }); }
+}
+
+async function buildBootstrap(tenantId: string, operationSignal: AbortSignal) {
   try {
     const supabase = createServiceClient();
     const controller = new AbortController();
@@ -36,7 +44,7 @@ export async function GET(request: NextRequest) {
           .select('id, name, sort_order')
           .eq('tenant_id', tenantId)
           .eq('active', true)
-          .order('sort_order', { ascending: true }), controller.signal),
+          .order('sort_order', { ascending: true }), AbortSignal.any([controller.signal, operationSignal])),
         withAbort(supabase
           .from('menu_items')
           .select('id, name, price, category_id, description, image_url, available, sort_order')

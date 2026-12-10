@@ -17,6 +17,7 @@ export type CashClosingOrder = {
   payment_method?: string | null;
   payment_breakdown?: any[] | null;
   created_at?: string | null;
+  updated_at?: string | null;
 };
 
 export type CashBillPayment = {
@@ -28,6 +29,7 @@ export type CashBillPayment = {
   staff_name?: string | null;
   paid_at?: string | null;
   notes?: string | null;
+  updated_at?: string | null;
 };
 
 export interface CashClosingStats {
@@ -61,8 +63,8 @@ type CashClosingPeriod = {
   operationalCloseTime: string;
 };
 
-const ORDER_SELECT = 'id, order_number, total, tax, delivery_fee, delivery_type, payment_method, payment_breakdown, payment_status, status, created_at, notes';
-const ORDER_SELECT_WITHOUT_PAYMENT_BREAKDOWN = 'id, order_number, total, tax, delivery_fee, delivery_type, payment_method, payment_status, status, created_at, notes';
+const ORDER_SELECT = 'id, order_number, total, tax, delivery_fee, delivery_type, payment_method, payment_breakdown, payment_status, status, created_at, updated_at, notes';
+const ORDER_SELECT_WITHOUT_PAYMENT_BREAKDOWN = 'id, order_number, total, tax, delivery_fee, delivery_type, payment_method, payment_status, status, created_at, updated_at, notes';
 const CASH_CLOSING_QUERY_TIMEOUT_MS = 8_000;
 const CASH_CLOSING_ORDER_PAGE_SIZE = 1000;
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
@@ -119,7 +121,7 @@ async function fetchCashClosingOrders(
   const rows: any[] = [];
 
   while (true) {
-    const query = supabase.rpc('get_unclosed_cash_orders', {
+    const query = supabase.rpc('get_unclosed_cash_orders_for_closing', {
       p_tenant_id: args.tenantId, p_start: args.startIso, p_end: args.endIso,
       p_paid_only: args.paidOnly === true, p_limit: CASH_CLOSING_ORDER_PAGE_SIZE, p_offset: from,
     }).select(args.select);
@@ -201,6 +203,7 @@ function statsFromOrders(period: CashClosingPeriod, orders: any[] = [], billPaym
     amount: Number(payment.amount) || 0,
     staff_name: payment.staff_name,
     paid_at: payment.paid_at,
+    updated_at: payment.updated_at,
     notes: payment.notes,
   }));
 
@@ -225,6 +228,7 @@ function statsFromOrders(period: CashClosingPeriod, orders: any[] = [], billPaym
       payment_method: order.payment_method,
       payment_breakdown: Array.isArray(order.payment_breakdown) ? order.payment_breakdown : null,
       created_at: order.created_at,
+      updated_at: order.updated_at,
     })),
     billPayments: normalizedBillPayments,
     ...period,
@@ -253,14 +257,6 @@ function statsFromOrders(period: CashClosingPeriod, orders: any[] = [], billPaym
   });
 
   return stats;
-}
-
-function isMissingDeliveryClosingColumns(error: any) {
-  const text = `${error?.message || ''} ${error?.details || ''} ${error?.hint || ''}`;
-  return (
-    error?.code === 'PGRST204' &&
-    (text.includes('total_delivery_fees') || text.includes('delivery_order_count'))
-  );
 }
 
 function isMissingPaymentBreakdownColumn(error: any) {
@@ -353,28 +349,32 @@ async function getOpenBillPayments(
   periodEnd: string,
   signal: AbortSignal
 ) {
-  const { data, error } = await runCashClosingQuery<{ data: any[] | null; error: any }>(
-    supabase
-      .from('cash_bill_payments')
-      .select('id, supplier_name, concept, invoice_number, amount, staff_name, paid_at, notes')
-      .eq('tenant_id', tenantId)
-      .eq('status', 'active')
-      .eq('payment_method', 'cash')
-      .is('cash_closing_id', null)
-      .gte('paid_at', periodStart)
-      .lt('paid_at', periodEnd)
-      .order('paid_at', { ascending: true })
-      .limit(500),
-    'La consulta de pagos de facturas',
-    signal
-  );
+  const payments: any[] = [];
+  for (let from = 0; ; from += 500) {
+    const { data, error } = await runCashClosingQuery<{ data: any[] | null; error: any }>(
+      supabase
+        .from('cash_bill_payments')
+        .select('id, supplier_name, concept, invoice_number, amount, staff_name, paid_at, updated_at, notes')
+        .eq('tenant_id', tenantId)
+        .eq('status', 'active')
+        .eq('payment_method', 'cash')
+        .is('cash_closing_id', null)
+        .gte('paid_at', periodStart)
+        .lt('paid_at', periodEnd)
+        .order('paid_at', { ascending: true }).order('id')
+        .range(from, from + 499),
+      'La consulta de pagos de facturas',
+      signal
+    );
 
-  if (error) {
-    if (isMissingBillPaymentsTable(error)) return [];
-    throw error;
+    if (error) {
+      if (isMissingBillPaymentsTable(error)) return [];
+      throw error;
+    }
+
+    payments.push(...(data || []));
+    if (!data || data.length < 500) return payments;
   }
-
-  return data || [];
 }
 
 function isMissingCashClosingPeriodColumns(error: any) {
@@ -555,7 +555,9 @@ export async function saveCashClosingWithServiceClient(
   closingData: CashClosingStats & {
     actualCashCount: number;
     notes: string;
-  }
+  },
+  requestId: string,
+  intent: Record<string, unknown>
 ) {
   const expectedTotal = Math.max(0, closingData.cashSales - (Number(closingData.billPaymentsTotal) || 0));
   const difference = expectedTotal - closingData.actualCashCount;
@@ -575,6 +577,8 @@ export async function saveCashClosingWithServiceClient(
     total_sales: closingData.totalSales,
     total_tax: closingData.totalTax,
     total_discount: closingData.totalDiscount,
+    total_delivery_fees: Number(closingData.totalDeliveryFees) || 0,
+    delivery_order_count: Number(closingData.deliveryOrderCount) || 0,
     expected_total: expectedTotal,
     actual_cash_count: closingData.actualCashCount,
     difference,
@@ -588,95 +592,28 @@ export async function saveCashClosingWithServiceClient(
     closed_at: new Date().toISOString(),
   };
 
-  const insertClosing = (includeDeliveryTotals: boolean) =>
-    supabase
-      .from('cash_closings')
-      .insert({
-        ...baseClosing,
-        ...(includeDeliveryTotals
-          ? {
-              total_delivery_fees: Number(closingData.totalDeliveryFees) || 0,
-              delivery_order_count: Number(closingData.deliveryOrderCount) || 0,
-            }
-          : {}),
-      })
-      .select()
-      .single();
-
-  let result = await runCashClosingQuery<{ data: any; error: any }>(
-    insertClosing(true),
-    'El guardado del cierre de caja'
+  const { data, error } = await runCashClosingQuery<{ data: SavedCashClosing | null; error: any }>(
+    supabase.rpc('save_pos_cash_closing_atomic', {
+      p_tenant_id: tenantId, p_request_id: requestId, p_intent: intent,
+      p_closing: baseClosing, p_stats: closingData,
+    }), 'El guardado del cierre de caja'
   );
-  if (result.error && isMissingCashClosingPeriodColumns(result.error)) {
-    const { period_start, period_end, ...closingWithoutPeriod } = baseClosing;
-    const insertWithoutPeriod = (includeDeliveryTotals: boolean) =>
-      supabase
-        .from('cash_closings')
-        .insert({
-          ...closingWithoutPeriod,
-          ...(includeDeliveryTotals
-            ? {
-                total_delivery_fees: Number(closingData.totalDeliveryFees) || 0,
-                delivery_order_count: Number(closingData.deliveryOrderCount) || 0,
-              }
-            : {}),
-        })
-        .select()
-        .single();
-
-    result = await runCashClosingQuery<{ data: any; error: any }>(
-      insertWithoutPeriod(true),
-      'El guardado del cierre de caja'
-    );
-    if (result.error && isMissingDeliveryClosingColumns(result.error)) {
-      result = await runCashClosingQuery<{ data: any; error: any }>(
-        insertWithoutPeriod(false),
-        'El guardado del cierre de caja'
-      );
-    }
-  }
-  if (result.error && isMissingDeliveryClosingColumns(result.error)) {
-    result = await runCashClosingQuery<{ data: any; error: any }>(
-      insertClosing(false),
-      'El guardado del cierre de caja'
-    );
-  }
-
-  const { data, error } = result;
+  if (error?.code === '23505' || error?.code === '23503') throw new CashClosingConflictError();
   if (error) throw error;
-  if (!data) throw new Error('No se pudo guardar el cierre de caja.');
-
-  if (closingData.closingOrders?.length) {
-    const { error: itemsError } = await runCashClosingQuery<{ data: any; error: any }>(
-      supabase
-        .from('cash_closing_items')
-        .insert(closingData.closingOrders.map(order => ({
-          cash_closing_id: data.id,
-          tenant_id: tenantId,
-          order_id: order.id,
-          order_number: order.order_number || null,
-          amount: order.total,
-          payment_method: order.payment_method || null,
-          created_at: order.created_at || new Date().toISOString(),
-        }))),
-      'El guardado de ventas del cierre'
-    );
-
-    if (itemsError) throw itemsError;
-  }
-
-  if (closingData.billPayments?.length) {
-    const { error: billPaymentsError } = await runCashClosingQuery<{ data: any; error: any }>(
-      supabase
-        .from('cash_bill_payments')
-        .update({ cash_closing_id: data.id, updated_at: new Date().toISOString() })
-        .eq('tenant_id', tenantId)
-        .in('id', closingData.billPayments.map(payment => payment.id)),
-      'La actualización de facturas del cierre'
-    );
-
-    if (billPaymentsError && !isMissingBillPaymentsTable(billPaymentsError)) throw billPaymentsError;
-  }
-
+  if (!data?.closing?.id || !data.stats) throw new Error('No se pudo confirmar el cierre. Reintenta para recuperar su confirmación.');
   return data;
+}
+
+export type SavedCashClosing = { closing: any; stats: CashClosingStats; mode: CashClosingMode; replayed?: boolean };
+export class CashClosingConflictError extends Error {
+  constructor() { super('El corte cambió o ya se cerró en otro TPV. Vuelve a abrir el corte antes de guardar.'); }
+}
+
+export async function findCashClosingConfirmation(supabase: SupabaseServiceClient, tenantId: string, requestId: string): Promise<SavedCashClosing | null> {
+  const { data, error } = await runCashClosingQuery<{ data: { response: SavedCashClosing } | null; error: any }>(
+    supabase.from('pos_cash_closing_requests').select('response').eq('tenant_id', tenantId).eq('request_id', requestId).maybeSingle(),
+    'La confirmación del cierre'
+  );
+  if (error) throw error;
+  return data?.response ? { ...data.response, replayed: true } : null;
 }

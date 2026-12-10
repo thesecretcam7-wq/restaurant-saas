@@ -25,10 +25,14 @@ beforeEach(() => {
   mocks.closing.mockResolvedValue(null)
   mocks.from.mockImplementation((table: string) => {
     let offset = 0
+    let start = -Infinity, end = Infinity, inclusive = true
     const query = {
       select: vi.fn().mockReturnThis(),
       eq: vi.fn(function (this: unknown, key: string, value: unknown) { mocks.filters(key, value); return this }),
-      gte: vi.fn().mockReturnThis(), lte: vi.fn().mockReturnThis(), order: vi.fn().mockReturnThis(),
+      gte: vi.fn(function (this: unknown, key: string, value: string) { if (key === 'created_at') start = Date.parse(value); return this }),
+      lte: vi.fn(function (this: unknown, key: string, value: string) { if (key === 'created_at') { end = Date.parse(value); inclusive = true }; return this }),
+      lt: vi.fn(function (this: unknown, key: string, value: string) { if (key === 'created_at') { end = Date.parse(value); inclusive = false }; return this }),
+      order: vi.fn().mockReturnThis(),
       abortSignal: vi.fn().mockReturnThis(), maybeSingle: vi.fn().mockReturnThis(),
       retry: vi.fn(function (this: unknown, enabled: boolean) { mocks.retries(enabled); return this }),
       range: vi.fn(function (this: unknown, start: number, end: number) {
@@ -39,7 +43,9 @@ beforeEach(() => {
           ? { data: { country: 'ES', timezone: 'Europe/Madrid' }, error: null }
           : mocks.failPage && offset > 0
             ? { data: null, error: new Error('Database timeout') }
-            : { data: mocks.rows.slice(offset, offset + 1000), error: null }
+            : { data: mocks.rows.filter(row => {
+              const time = Date.parse(String(row.created_at)); return time >= start && (inclusive ? time <= end : time < end)
+            }).slice(offset, offset + 1000), error: null }
         return Promise.resolve(result).then(resolve)
       },
     }
@@ -62,7 +68,7 @@ describe('monthly performance API', () => {
     expect(response.headers.get('cache-control')).toBe('private, no-store')
     expect(data.monthComparison.currentTotal).toBe(1005)
     expect(data.recommendations[0]).toMatchObject({ name: 'Cafe', quantity: 1005, revenue: 1005 })
-    expect(mocks.ranges.mock.calls).toEqual([[0, 999], [1000, 1999]])
+    expect(mocks.ranges.mock.calls).toEqual([[0, 999], [0, 999], [1000, 1999]])
     expect(mocks.filters).toHaveBeenCalledWith('tenant_id', 'restaurant-1')
     expect(mocks.filters).toHaveBeenCalledWith('payment_status', 'paid')
     expect(mocks.retries.mock.calls.every(([enabled]) => enabled === false)).toBe(true)

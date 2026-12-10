@@ -1,3 +1,5 @@
+import { createReadFlight } from '@/lib/server-read-flight';
+import { fetchAnalysisOrders } from '@/lib/analysis-orders';
 import { NextRequest, NextResponse } from 'next/server';
 import { getAiLimiter, getClientIp, applyRateLimit } from '@/lib/rate-limit';
 import { requireTenantAccess, tenantAuthErrorResponse } from '@/lib/tenant-api-auth';
@@ -6,6 +8,7 @@ import { getCurrencyByCountry } from '@/lib/currency';
 import { getRestaurantBusinessPeriod, getRestaurantLocale, getRestaurantTimeZone } from '@/lib/restaurant-time';
 import { calculatePendingPreviousCashClosingStats } from '@/lib/cash-closing-server';
 import { buildMonthSalesComparison, getMonthComparisonWindow, isPaidSale } from '@/lib/month-sales-comparison';
+const readForecast = createReadFlight();
 
 type OrderRow = {
   id: string;
@@ -78,6 +81,15 @@ export async function GET(request: NextRequest) {
 
   try {
     await requireTenantAccess(tenantId, { staffRoles: ['admin', 'cajero'] });
+    return (await readForecast('forecast:' + tenantId, signal => generateForecast(tenantId, signal), request.signal, 25_000)).clone();
+  } catch (error) {
+    if (error instanceof Error && ['Unauthorized', 'Forbidden'].includes(error.message)) return tenantAuthErrorResponse(error);
+    return NextResponse.json({ error: 'No se pudo actualizar el análisis' }, { status: 503 });
+  }
+}
+
+async function generateForecast(tenantId: string, operationSignal: AbortSignal) {
+  try {
     const supabase = createServiceClient();
 
     const now = new Date();
@@ -92,7 +104,7 @@ export async function GET(request: NextRequest) {
       .from('restaurant_settings')
       .select('country, timezone, operating_hours')
       .eq('tenant_id', tenantId)
-      .abortSignal(AbortSignal.timeout(8_000)).maybeSingle().retry(false);
+      .abortSignal(AbortSignal.any([operationSignal, AbortSignal.timeout(8_000)])).maybeSingle().retry(false);
     if (settingsError) throw settingsError;
     const currencyInfo = getCurrencyByCountry(settings?.country || 'ES');
     const timeZone = getRestaurantTimeZone({
@@ -109,23 +121,11 @@ export async function GET(request: NextRequest) {
 
     const { previousStart } = getMonthComparisonWindow(now, timeZone);
     const since = new Date(Math.min(Date.parse(previousStart), thirtyDaysAgo.getTime())).toISOString();
-    const orders: OrderRow[] = [];
-    const signal = AbortSignal.timeout(10_000);
-    // One bounded, paginated read serves both month comparison and existing analysis.
-    for (let offset = 0; ; offset += 1000) {
-      const { data, error } = await supabase.from('orders')
-        .select('id, created_at, total, payment_status, payment_method, status, delivery_type, items')
-        .eq('tenant_id', tenantId).eq('payment_status', 'paid')
-        .gte('created_at', since).lte('created_at', now.toISOString())
-        .order('created_at', { ascending: true }).order('id', { ascending: true })
-        .range(offset, offset + 999).retry(false).abortSignal(signal);
-      if (error) throw error;
-      orders.push(...((data || []) as OrderRow[]));
-      if (!data || data.length < 1000) break;
-    }
+    const signal = AbortSignal.any([operationSignal, AbortSignal.timeout(10_000)]);
+    const orders = await fetchAnalysisOrders(supabase, tenantId, since, thirtyDaysAgo.toISOString(), now.toISOString(), signal);
     const monthComparison = buildMonthSalesComparison(orders, now, timeZone);
     const paidOrders = orders.filter(order => isPaidSale(order) && Date.parse(order.created_at) >= thirtyDaysAgo.getTime());
-    const pendingClosingStats = await calculatePendingPreviousCashClosingStats(supabase, tenantId);
+    const pendingClosingStats = await calculatePendingPreviousCashClosingStats(supabase, tenantId, operationSignal);
     const openCashClosingOrderIds = new Set((pendingClosingStats?.closingOrders || []).map(order => order.id));
     const recentOrders = paidOrders.filter(order => new Date(order.created_at) >= sevenDaysAgo);
     const previousOrders = paidOrders.filter(order => {

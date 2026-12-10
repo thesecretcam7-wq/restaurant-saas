@@ -12,6 +12,20 @@ const sale = (id: string, created_at: string, extra = {}) => ({
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks() })
 
 describe('cash closing bounded reads', () => {
+  it('includes all invoices beyond the first 500 rather than silently dropping the rest', async () => {
+    const fetcher = vi.fn<typeof fetch>(async input => {
+      const url = new URL(String(input))
+      if (url.pathname.endsWith('/restaurant_settings')) return Response.json(settings)
+      if (url.pathname.endsWith('/cash_closings')) return Response.json(null)
+      if (url.pathname.includes('/rpc/')) return Response.json([])
+      expect(url.searchParams.get('tenant_id')).toBe('eq.tenant')
+      expect(url.searchParams.get('order')).toBe('paid_at.asc,id.asc')
+      return Response.json(Array.from({ length: Number(url.searchParams.get('offset')) === 0 ? 500 : 1 }, (_, i) => ({ id: String(i), amount: 2 })))
+    })
+    const stats = await calculateCurrentCashClosingStats(clientFor(fetcher), 'tenant')
+    expect(stats.billPaymentsCount).toBe(501)
+    expect(stats.billPaymentsTotal).toBe(1002)
+  })
   it('uses a tenant-scoped anti-join, preserves split payments and open bills', async () => {
     const fetcher = vi.fn<typeof fetch>(async (input, options) => {
       const url = new URL(String(input))
@@ -19,7 +33,7 @@ describe('cash closing bounded reads', () => {
       if (url.pathname.endsWith('/restaurant_settings')) return Response.json(settings)
       if (url.pathname.endsWith('/cash_closings')) return Response.json(null)
       if (url.pathname.endsWith('/cash_bill_payments')) return Response.json([{ id: 'bill', amount: 2 }])
-      expect(url.pathname).toBe('/rest/v1/rpc/get_unclosed_cash_orders')
+      expect(url.pathname).toBe('/rest/v1/rpc/get_unclosed_cash_orders_for_closing')
       expect(JSON.parse(String(options?.body))).toMatchObject({p_tenant_id:'tenant',p_paid_only:false,p_offset:0,p_limit:1000})
       return Response.json([
         sale('mixed', new Date().toISOString(), { payment_breakdown: [{ method: 'cash', amount: 4 }, { method: 'stripe', amount: 6 }] }),
@@ -59,7 +73,7 @@ describe('cash closing bounded reads', () => {
     const fetcher = vi.fn<typeof fetch>(async input => {
       const url = new URL(String(input))
       if (url.pathname.endsWith('/restaurant_settings')) return Response.json(settings)
-      if (url.pathname.endsWith('/get_unclosed_cash_orders')) return Response.json([sale('late-sale', old)])
+      if (url.pathname.endsWith('/get_unclosed_cash_orders_for_closing')) return Response.json([sale('late-sale', old)])
       if (url.pathname.endsWith('/cash_bill_payments')) return Response.json([])
       expect(url.searchParams.get('cash_closing_items')).toBe('is.null')
       expect(url.searchParams.get('cash_closing_items.tenant_id')).toBe('eq.tenant')

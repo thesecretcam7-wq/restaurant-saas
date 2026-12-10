@@ -1,3 +1,4 @@
+import { createReadFlight } from '@/lib/server-read-flight'
 import Link from 'next/link'
 import {
   ArrowRight,
@@ -55,6 +56,7 @@ interface BillPayment {
   paid_at?: string | null
 }
 
+const readDashboard = createReadFlight()
 const PAGE_SIZE = 1000
 const cancelledStatuses = new Set(['cancelled', 'canceled', 'voided', 'deleted', 'anulado', 'cancelado'])
 
@@ -90,52 +92,56 @@ function orderChannel(order: DashboardOrder) {
 }
 
 async function fetchMonthOrders(supabase: any, tenantId: string, startIso: string) {
-  const rows: DashboardOrder[] = []
-  let from = 0
+  return readDashboard('orders:' + tenantId + ':' + startIso, async signal => {
+    const rows: DashboardOrder[] = []
+    let from = 0
 
-  while (true) {
-    const { data, error } = await supabase
-      .from('orders')
-      .select('id, order_number, customer_name, table_number, delivery_type, total, status, payment_status, payment_method, payment_breakdown, created_at')
-      .retry(false)
-      .abortSignal(AbortSignal.timeout(8_000))
-      .eq('tenant_id', tenantId)
-      .gte('created_at', startIso)
-      .order('created_at', { ascending: false })
-      .range(from, from + PAGE_SIZE - 1)
+    while (true) {
+      const { data, error } = await supabase
+        .from('orders')
+        .select('id, order_number, customer_name, table_number, delivery_type, total, status, payment_status, payment_method, payment_breakdown, created_at')
+        .retry(false)
+        .abortSignal(AbortSignal.any([signal, AbortSignal.timeout(8_000)]))
+        .eq('tenant_id', tenantId)
+        .gte('created_at', startIso)
+        .order('created_at', { ascending: false }).order('id')
+        .range(from, from + PAGE_SIZE - 1)
 
-    if (error) throw error
-    rows.push(...((data || []) as DashboardOrder[]))
-    if (!data || data.length < PAGE_SIZE) break
-    from += PAGE_SIZE
-  }
+      if (error) throw error
+      rows.push(...((data || []) as DashboardOrder[]))
+      if (!data || data.length < PAGE_SIZE) break
+      from += PAGE_SIZE
+    }
 
-  return rows
+    return rows
+  }, undefined, 15_000)
 }
 
 async function fetchMonthBillPayments(supabase: any, tenantId: string, startIso: string) {
-  const rows: BillPayment[] = []
-  let from = 0
+  return readDashboard('cash_bill_payments:' + tenantId + ':' + startIso, async signal => {
+    const rows: BillPayment[] = []
+    let from = 0
 
-  while (true) {
-    const { data, error } = await supabase
-      .from('cash_bill_payments')
-      .select('id, supplier_name, concept, invoice_number, amount, payment_method, paid_at, cash_closing_id')
-      .retry(false)
-      .abortSignal(AbortSignal.timeout(8_000))
-      .eq('tenant_id', tenantId)
-      .eq('status', 'active')
-      .gte('paid_at', startIso)
-      .order('paid_at', { ascending: false })
-      .range(from, from + PAGE_SIZE - 1)
+    while (true) {
+      const { data, error } = await supabase
+        .from('cash_bill_payments')
+        .select('id, supplier_name, concept, invoice_number, amount, payment_method, paid_at, cash_closing_id')
+        .retry(false)
+        .abortSignal(AbortSignal.any([signal, AbortSignal.timeout(8_000)]))
+        .eq('tenant_id', tenantId)
+        .eq('status', 'active')
+        .gte('paid_at', startIso)
+        .order('paid_at', { ascending: false }).order('id')
+        .range(from, from + PAGE_SIZE - 1)
 
-    if (error) throw error
-    rows.push(...((data || []) as BillPayment[]))
-    if (!data || data.length < PAGE_SIZE) break
-    from += PAGE_SIZE
-  }
+      if (error) throw error
+      rows.push(...((data || []) as BillPayment[]))
+      if (!data || data.length < PAGE_SIZE) break
+      from += PAGE_SIZE
+    }
 
-  return rows
+    return rows
+  }, undefined, 15_000)
 }
 
 export default async function DashboardPage({ params }: DashboardProps) {
