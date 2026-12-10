@@ -1,6 +1,7 @@
 import { createBrowserClient } from '@supabase/ssr'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { supabaseFetch } from './network'
+import { createRefreshLifecycle } from './refresh-lifecycle'
 
 type BrowserSupabaseClient = SupabaseClient<any, 'public', any>
 
@@ -16,18 +17,16 @@ export function createClient(): BrowserSupabaseClient {
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
     {
       global: { fetch: supabaseFetch },
-      auth: { autoRefreshToken: typeof window !== 'undefined' && navigator.onLine !== false },
+      // Our lifecycle controller owns the ticker. Do not start a second SDK loop.
+      auth: { autoRefreshToken: false },
     }
   ) as BrowserSupabaseClient
 
   if (typeof window !== 'undefined') {
     const client = browserClient
+    const setRefreshActive = createRefreshLifecycle(client.auth)
     const syncRefresh = () => {
-      if (navigator.onLine && document.visibilityState === 'visible') {
-        void client.auth.startAutoRefresh()
-      } else {
-        void client.auth.stopAutoRefresh()
-      }
+      void setRefreshActive(navigator.onLine !== false && document.visibilityState === 'visible')
     }
     window.addEventListener('offline', syncRefresh)
     window.addEventListener('online', syncRefresh)

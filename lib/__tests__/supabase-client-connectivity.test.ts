@@ -5,7 +5,7 @@ const { browserFactory, startRefresh, stopRefresh } = vi.hoisted(() => {
   const stopRefresh = vi.fn().mockResolvedValue(undefined)
   return {
     startRefresh, stopRefresh,
-    browserFactory: vi.fn(() => ({ auth: { startAutoRefresh: startRefresh, stopAutoRefresh: stopRefresh } })),
+    browserFactory: vi.fn(() => ({ auth: { initialize: vi.fn().mockResolvedValue({ error: null }), startAutoRefresh: startRefresh, stopAutoRefresh: stopRefresh } })),
   }
 })
 
@@ -29,6 +29,7 @@ describe('browser session refresh lifecycle', () => {
     const { createClient } = await import('../supabase/client')
 
     expect(createClient()).toBe(createClient())
+    await vi.waitFor(() => expect(stopRefresh).toHaveBeenCalledTimes(1))
     expect(browserFactory).toHaveBeenCalledTimes(1)
     expect(browserFactory.mock.calls[0]).toEqual(expect.arrayContaining([
       expect.objectContaining({ auth: { autoRefreshToken: false } }),
@@ -38,16 +39,16 @@ describe('browser session refresh lifecycle', () => {
 
     networkState.onLine = true
     browser.dispatchEvent(new Event('online'))
-    expect(startRefresh).toHaveBeenCalledTimes(1)
+    await vi.waitFor(() => expect(startRefresh).toHaveBeenCalledTimes(1))
     documentState.visibilityState = 'hidden'
     documentState.dispatchEvent(new Event('visibilitychange'))
-    expect(stopRefresh).toHaveBeenCalledTimes(2)
+    await vi.waitFor(() => expect(stopRefresh).toHaveBeenCalledTimes(2))
     documentState.visibilityState = 'visible'
     documentState.dispatchEvent(new Event('visibilitychange'))
-    expect(startRefresh).toHaveBeenCalledTimes(2)
+    await vi.waitFor(() => expect(startRefresh).toHaveBeenCalledTimes(2))
     networkState.onLine = false
     browser.dispatchEvent(new Event('offline'))
-    expect(stopRefresh).toHaveBeenCalledTimes(3)
+    await vi.waitFor(() => expect(stopRefresh).toHaveBeenCalledTimes(3))
   })
 
   it('does not start browser refresh timers during server rendering', async () => {
