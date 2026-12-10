@@ -4,6 +4,27 @@ import { createPOSCloudProbe, fetchPOSBootstrapWithTimeout } from '../pos-cloud-
 afterEach(() => vi.useRealTimers())
 
 describe('POS cloud connectivity', () => {
+  it('also bounds a bootstrap body that stalls after its headers arrive', async () => {
+    vi.useFakeTimers()
+    const fetcher = vi.fn<typeof fetch>(async (_url, options) => new Response(new ReadableStream({
+      start(stream) { options?.signal?.addEventListener('abort', () => stream.error(new DOMException('Aborted', 'AbortError')), { once: true }) },
+    }), { headers: { 'content-type': 'application/json' } }))
+    const request = fetchPOSBootstrapWithTimeout('tenant', fetcher)
+    await vi.advanceTimersByTimeAsync(8_001)
+    expect(await request).toBeNull()
+    expect(fetcher.mock.calls[0][1]?.signal?.aborted).toBe(true)
+  })
+
+  it('preserves complete payloads and failure statuses so recovery can use the local cache', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockImplementationOnce(async () => Response.json({ error: 'unavailable' }, { status: 503 }))
+      .mockImplementationOnce(async () => Response.json({ menu: [{ id: 'fixture-product' }] }, { headers: { 'x-fixture': 'preserved' } }))
+    expect((await fetchPOSBootstrapWithTimeout('tenant', fetcher))?.status).toBe(503)
+    const recovered = await fetchPOSBootstrapWithTimeout('tenant', fetcher)
+    expect(recovered?.headers.get('x-fixture')).toBe('preserved')
+    expect(await recovered?.json()).toEqual({ menu: [{ id: 'fixture-product' }] })
+    expect(fetcher).toHaveBeenCalledTimes(2)
+  })
+
   it('cancels bootstrap requests that time out instead of leaving them running', async () => {
     vi.useFakeTimers()
     const fetcher = vi.fn<typeof fetch>((_url, options) => new Promise((_resolve, reject) => {

@@ -58,8 +58,14 @@ export async function fetchPOSBootstrapWithTimeout(
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
   try {
-    return await fetcher(`/api/pos/bootstrap?tenantId=${encodeURIComponent(tenantId)}`, {
+    const response = await fetcher(`/api/pos/bootstrap?tenantId=${encodeURIComponent(tenantId)}`, {
       credentials: 'include', cache: 'no-store', signal: controller.signal,
+    })
+    // Keep the deadline through the payload. Otherwise response.json() in the
+    // TPV can hang forever and keep menuDataFetchInFlight locked after resume.
+    const body = await response.arrayBuffer()
+    return new Response(body.byteLength ? body : null, {
+      status: response.status, statusText: response.statusText, headers: response.headers,
     })
   } catch {
     return null
