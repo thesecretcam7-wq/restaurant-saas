@@ -73,7 +73,8 @@ Pruebas relevantes:
 - enlaces históricos idénticos antes/después de aplicar la migración;
 - treinta estados de carrito idénticos conservan la misma fecha de escritura;
 - diez arranques simultáneos de catálogo: seis consultas en vez de sesenta;
-- cancelación entre consumidores, sin conservar resultados financieros antiguos;
+- cancelación entre consumidores y de las seis lecturas al salir del catálogo,
+  sin conservar resultados financieros antiguos;
 - equivalencia de la comparación mensual y lectura de 501 facturas completas.
 
 La causa de la indisponibilidad conjunta de Auth, REST y métricas todavía no está
@@ -83,7 +84,7 @@ infraestructura no vuelva a fallar.
 
 ## Resultado de la validación
 
-- 501 pruebas de Vitest en 77 archivos superadas.
+- 502 pruebas de Vitest en 77 archivos superadas.
 - Compilación Next.js, TypeScript y 112 páginas estáticas completadas.
 - Migraciones aplicadas: 20261210202617_atomic_pos_cash_closing y
   20261210202630_skip_unchanged_pos_cart_writes.

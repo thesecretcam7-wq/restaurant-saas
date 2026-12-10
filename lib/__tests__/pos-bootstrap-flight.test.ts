@@ -24,4 +24,19 @@ describe('POS catalog burst reads', () => {
     await GET(new NextRequest('https://app.test/api/pos/bootstrap?tenantId=fixture'))
     expect(m.fetch).toHaveBeenCalledTimes(12)
   })
+  it('cancels all six reads when the last screen leaves', async () => {
+    const signals: AbortSignal[] = []
+    m.fetch.mockImplementation((_input, init) => new Promise((_resolve, reject) => {
+      const signal = init!.signal!
+      signals.push(signal)
+      signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+    }))
+    const { GET } = await import('@/app/api/pos/bootstrap/route')
+    const controller = new AbortController()
+    const response = GET(new NextRequest('https://app.test/api/pos/bootstrap?tenantId=fixture', { signal: controller.signal }))
+    await vi.waitFor(() => expect(signals).toHaveLength(6))
+    controller.abort()
+    expect((await response).status).toBe(504)
+    expect(signals.every(signal => signal.aborted)).toBe(true)
+  })
 })
