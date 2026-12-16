@@ -45,6 +45,7 @@ beforeAll(async () => {
   await db.exec(fixtureSQL)
   await db.exec(readFileSync('supabase/migrations/20261210202617_atomic_pos_cash_closing.sql', 'utf8'))
   await db.exec(readFileSync('supabase/migrations/20261210202630_skip_unchanged_pos_cart_writes.sql', 'utf8'))
+  await db.exec(readFileSync('supabase/migrations/20261216190748_restore_versioned_closing_custom_plans.sql', 'utf8'))
   await db.exec('grant select,insert,update on tenants,orders,cash_closings,cash_closing_items,cash_bill_payments,pos_carts to service_role')
 }, 30_000)
 afterAll(async () => { await db?.close() })

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { counterRates, memorySummary, parseMetrics } from '../lib/supabase-metrics.mjs'
+import { counterRates, memorySummary, parseMetrics, resourceSummary } from '../lib/supabase-metrics.mjs'
 
 test('retains memory reservations but strips SQL, project and arbitrary exporter labels', () => {
   const result = parseMetrics(`node_memory_Committed_AS_bytes{service_type="db",supabase_project_ref="secret",query="private sql"} 1500
@@ -28,4 +28,21 @@ test('compares matching counters and discards rebooted or reset counters', () =>
   assert.deepEqual(counterRates(before, after, 0), [])
   assert.deepEqual(counterRates(before, parseMetrics('node_boot_time_seconds 200\nnode_disk_read_bytes_total{device="vda"} 9999'), 60), [])
   assert.deepEqual(counterRates(before, parseMetrics('node_disk_read_bytes_total{device="vda"} 10'), 60), [])
+})
+
+test('detects I/O stalls using host wait and each disk instead of adding disk counters', () => {
+  const resources = resourceSummary([], [
+    { name: 'node_cpu_seconds_total', labels: 'cpu="0",mode="iowait"', perSecond: 0.85 },
+    { name: 'node_cpu_seconds_total', labels: 'cpu="0",mode="idle"', perSecond: 0.1 },
+    { name: 'node_cpu_seconds_total', labels: 'cpu="0",mode="user"', perSecond: 0.05 },
+    { name: 'node_disk_io_time_seconds_total', labels: 'device="system"', perSecond: 0.82 },
+    { name: 'node_disk_io_time_seconds_total', labels: 'device="data"', perSecond: 0.02 },
+    { name: 'node_vmstat_pswpout', perSecond: 20 },
+  ])
+  assert.equal(resources.ioWaitPercent, 85)
+  assert.equal(Math.round(resources.cpuBusyPercent), 5)
+  assert.equal(resources.diskBusy.length, 2)
+  assert.deepEqual(resources.alerts, ['high_io_wait', 'high_disk_busy_time'])
+  assert.equal(resources.swapActivity[0].perSecond, 20)
+  assert.equal(resourceSummary([], []).ioWaitPercent, undefined)
 })

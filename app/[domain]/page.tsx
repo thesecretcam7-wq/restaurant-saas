@@ -6,6 +6,7 @@ import Link from 'next/link'
 import type { CSSProperties } from 'react'
 import { cookies, headers } from 'next/headers'
 import { createClient } from '@/lib/supabase/server'
+import { getStoreItemCounts } from '@/lib/store-popularity'
 import { getTenantContext } from '@/lib/tenant'
 import { getPageConfig, getBorderRadius, getCardClasses, getButtonClasses } from '@/lib/pageConfig'
 import BannerSection from '@/components/store/sections/BannerSection'
@@ -72,24 +73,9 @@ export default async function HomePage({ params }: HomePageProps) {
   const themeMode = appearance.theme_mode
 
   const supabase = await createClient()
-  // Featured products need a recent sample, not the full sales history per visit.
-  const { data: orders } = await supabase.from('orders').select('items')
-    .eq('tenant_id', tenant.id)
-    .eq('payment_status', 'paid')
-    .gte('created_at', new Date(Date.now() - 30 * 86400000).toISOString())
-    .order('created_at', { ascending: false })
-    .limit(500)
-    .retry(false)
-    .abortSignal(AbortSignal.timeout(5_000))
-
-  const itemCounts: Record<string, number> = {}
-  orders?.forEach(order => {
-    if (!Array.isArray(order.items)) return
-    order.items.forEach((item: any) => {
-      const itemId = item.id || item.menu_item_id
-      if (itemId) itemCounts[itemId] = (itemCounts[itemId] || 0) + (item.quantity || item.qty || 1)
-    })
-  })
+  const itemCounts = await getStoreItemCounts(
+    supabase, tenant.id, cookieStore.getAll(), process.env.NEXT_PUBLIC_SUPABASE_URL!,
+  )
 
   const topItemIds = Object.entries(itemCounts)
     .sort((a, b) => b[1] - a[1])
