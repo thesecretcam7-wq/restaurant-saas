@@ -15,8 +15,8 @@ export async function GET(request: NextRequest) {
     const db = createServiceClient(), signal = AbortSignal.timeout(8000)
     const inventory = []
     for (let offset=0; ; offset+=500) {
-      let query=db.from('inventory').select(details?'*, recipe_links:product_recipes(count)':'*').eq('tenant_id',tenantId)
-      if (details) query=query.eq('recipe_links.tenant_id',tenantId)
+      let query=db.from('inventory').select(details?'*, recipe_links:product_recipes(count), sale_links:inventory_sale_links(menu_item_id,units_per_sale,starts_at)':'*').eq('tenant_id',tenantId)
+      if (details) query=query.eq('recipe_links.tenant_id',tenantId).eq('sale_links.tenant_id',tenantId).is('sale_links.ends_at',null)
       const result=await query.order('product_name').order('id').range(offset,offset+499).retry(false).abortSignal(signal)
       if (result.error) throw result.error
       for (const row of result.data || []) {

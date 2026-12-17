@@ -24,7 +24,8 @@ export function InventoryMovementForm({tenantId,item,type,pending,onClose,onSave
   const quantityLabel=type==='adjustment'?'Cantidad contada ahora':type==='damage'?'Cantidad que se ha perdido':packages?'Número de paquetes':'Cantidad recibida'
   async function submit(event:React.FormEvent) {
     event.preventDefault();if(guard.current)return;setError('')
-    if (!uncertain&&(!validQuantity(amount)||(type!=='adjustment'&&amount===0)||after<0)) {setError(after<0?'La merma supera las existencias disponibles.':'Escribe una cantidad válida, con hasta tres decimales.');return}
+    const invalidNegative=after<0&&type!=='purchase'&&type!=='return'
+    if (!uncertain&&(!validQuantity(amount)||(type!=='adjustment'&&amount===0)||invalidNegative)) {setError(invalidNegative?'La merma supera las existencias disponibles.':'Escribe una cantidad válida, con hasta tres decimales.');return}
     guard.current=true;setBusy(true)
     const command=frozen.current || {kind:'movement' as const,tenantId,itemId:item.id,body:{tenantId,movementType:type,quantity:amount,
       expectedStock:type==='adjustment'?item.current_stock:null,notes,requestId:crypto.randomUUID()}}

@@ -7,6 +7,7 @@ import { Plus, RefreshCw, Search, Keyboard, PackagePlus, ClipboardCheck, MoreHor
 import { InventoryItemForm } from './InventoryItemForm'
 import { InventoryMovementForm } from './InventoryMovementForm'
 import { InventoryHistory } from './InventoryHistory'
+import { InventorySaleLinks } from './InventorySaleLinks'
 import { TextKeyboard } from './TextKeyboard'
 import { getCurrencyByCountry } from '@/lib/currency'
 import { inventoryStatus, normalizeInventoryItem, reorderQuantity, unitLabel, type InventoryItem, type ManualMovement } from '@/lib/inventory-workflow'
@@ -24,10 +25,12 @@ export function InventoryManager({tenantId,tenantSlug}:{tenantId:string;tenantSl
   const [setupNext,setSetupNext]=useState<{id:string;type:ManualMovement}|null>(null)
   const [movement,setMovement]=useState<{id:string;type:ManualMovement}|null>(null),[history,setHistory]=useState<InventoryItem|null>(null)
   const [pending,setPending]=useState<InventoryCommand|null>(null)
+  const [linking,setLinking]=useState<InventoryItem|null>(null)
   const controller=useRef<AbortController|null>(null)
+  const lastRequested=useRef(0)
   const load=useCallback(async () => {
     controller.current?.abort();const request=new AbortController();controller.current=request
-    setRefreshing(true);setError('');setMessage('')
+    lastRequested.current=Date.now();setRefreshing(true);setError('');setMessage('')
     try {
       const response=await fetch('/api/inventory?tenantId='+tenantId+'&includeDetails=true',{credentials:'include',cache:'no-store',
         signal:AbortSignal.any([request.signal,AbortSignal.timeout(10000)])})
@@ -39,12 +42,20 @@ export function InventoryManager({tenantId,tenantSlug}:{tenantId:string;tenantSl
     finally{if(!request.signal.aborted)setRefreshing(false)}
   },[tenantId])
   useEffect(()=>{
-    setItems([]);setLoaded(false);setFilter('all');setPage(0);setSearch('');setEditor(null);setMovement(null);setHistory(null)
+    setItems([]);setLoaded(false);setFilter('all');setPage(0);setSearch('');setEditor(null);setMovement(null);setHistory(null);setLinking(null)
     setPending(pendingInventoryCommand(tenantId));void load()
     const storage=()=>setPending(pendingInventoryCommand(tenantId))
     window.addEventListener('storage',storage)
     return()=>{controller.current?.abort();window.removeEventListener('storage',storage)}
   },[tenantId,load])
+  useEffect(()=>{
+    const refresh=()=>{
+      if(document.hidden||navigator.onLine===false||editor||movement||history||linking||Date.now()-lastRequested.current<30000)return
+      void load()
+    }
+    window.addEventListener('focus',refresh);window.addEventListener('online',refresh);document.addEventListener('visibilitychange',refresh)
+    return()=>{window.removeEventListener('focus',refresh);window.removeEventListener('online',refresh);document.removeEventListener('visibilitychange',refresh)}
+  },[editor,movement,history,linking,load])
   const currency=getCurrencyByCountry(country)
   const money=(value:number)=>value.toLocaleString(currency.locale,{style:'currency',currency:currency.code})
   const fmt=(value:number)=>value.toLocaleString('es-ES',{maximumFractionDigits:3})
@@ -120,8 +131,12 @@ export function InventoryManager({tenantId,tenantSlug}:{tenantId:string;tenantSl
         {pageItems.map(item=>{
           const status=inventoryStatus(item),suggestion=reorderQuantity(item)
           return <article key={item.id} className="inventory-row" aria-label={item.product_name}>
-            <div className="inventory-row-name"><h3>{item.product_name}</h3><p>{item.supplier || item.sku || (item.recipe_count?'Usado en '+item.recipe_count+' receta(s)':'Existencias del almacén')}</p></div>
-            <div className="inventory-row-stock"><strong>{fmt(item.current_stock)} <small>{unitLabel(item.unit)}</small></strong><span className={'inventory-badge inventory-badge-'+status}>{statuses[status]}</span></div>
+            <div className="inventory-row-name"><h3>{item.product_name}</h3><p>{item.supplier || item.sku || (item.recipe_count?'Usado en '+item.recipe_count+' receta(s)':'Existencias del almacén')}</p>
+              <button className={'inventory-link-action'+(item.sale_links?.length?' is-active':'')} disabled={Boolean(pending)||!item.unit} onClick={()=>setLinking(item)}>
+                {item.sale_links?.length?'Descuento TPV activo · Ver vínculo':item.recipe_count?'Configurar descuento TPV':'Vincular al TPV'}
+              </button>
+            </div>
+            <div className="inventory-row-stock"><strong>{fmt(item.current_stock)} <small>{unitLabel(item.unit)}</small></strong><span className={'inventory-badge inventory-badge-'+status}>{item.current_stock<0?'Revisar recuento':statuses[status]}</span></div>
             <div className="inventory-row-target"><span>Mínimo {fmt(item.min_stock)} {unitLabel(item.unit)}</span>{['low','empty'].includes(status)&&suggestion>0?<b>Reponer {fmt(suggestion)} {unitLabel(item.unit)}</b>:<small>{item.cost_per_unit>0?money(item.current_stock*item.cost_per_unit)+' en existencias':status==='setup'?'Pendiente del primer recuento':'Coste sin indicar'}</small>}</div>
             <div className="inventory-row-actions"><button disabled={Boolean(pending)} onClick={()=>act(item,'purchase')}><PackagePlus size={17}/>Recibir</button><button disabled={Boolean(pending)} onClick={()=>act(item,'adjustment')}><ClipboardCheck size={17}/>Contar</button><button aria-label={'Más opciones para '+item.product_name} aria-expanded={moreId===item.id} onClick={()=>setMoreId(previous=>previous===item.id?null:item.id)}><MoreHorizontal size={20}/></button></div>
             {moreId===item.id&&<div className="inventory-row-more"><button onClick={()=>{setHistory(item);setMoreId(null)}}>Historial</button><button disabled={Boolean(pending)} onClick={()=>{setEditor(item);setMoreId(null)}}>Datos del artículo</button><button disabled={Boolean(pending)} onClick={()=>act(item,'damage')}>Registrar merma</button>{tenantSlug&&<a href={'/'+tenantSlug+'/admin/productos'}>Configurar recetas en Productos</a>}</div>}
@@ -129,12 +144,15 @@ export function InventoryManager({tenantId,tenantSlug}:{tenantId:string;tenantSl
         })}
         {visible.length>24&&<nav className="inventory-pagination" aria-label="Páginas de inventario"><button className="admin-button-ghost" disabled={currentPage===0} onClick={()=>setPage(currentPage-1)}>Anterior</button><span>Página {currentPage+1} de {Math.ceil(visible.length/24)}</span><button className="admin-button-ghost" disabled={(currentPage+1)*24>=visible.length} onClick={()=>setPage(currentPage+1)}>Siguiente</button></nav>}
       </section>
-      <p className="inventory-help inventory-bottom-note">Estos cambios controlan existencias. Las ventas se registran en el TPV y las facturas pagadas en Compras. Los descuentos por recetas conservan su configuración actual.</p>
+      <p className="inventory-help inventory-bottom-note">Vincula las bebidas al TPV para descontarlas al vender. Recibir mercancía suma existencias; Contar fija lo que tienes ahora. Las facturas pagadas se registran en Compras.</p>
     </>}
     {!loaded&&refreshing&&<div className="inventory-empty" role="status">Cargando inventario…</div>}
     {editor&&<InventoryItemForm key={editor==='new'?'new':editor.id} tenantId={tenantId} item={editor==='new'?undefined:editor} nextActionLabel={setupNext?(setupNext.type==='adjustment'?'Guardar y contar':'Guardar y recibir'):undefined} pending={pending?.kind==='create'?pending:null} onClose={()=>{setEditor(null);setSetupNext(null)}} onPending={updatePending} onSaved={saved}/>}
     {movement&&movementItem&&<InventoryMovementForm key={movement.id+movement.type} tenantId={tenantId} item={movementItem} type={movement.type} pending={pending?.kind==='movement'?pending:null} onClose={()=>setMovement(null)} onSaved={saved} onPending={updatePending} onConflict={load}/>}
     {history&&<InventoryHistory tenantId={tenantId} item={history} onClose={()=>setHistory(null)}/>}
+    {linking&&<InventorySaleLinks key={tenantId+linking.id} tenantId={tenantId} item={linking} onClose={()=>setLinking(null)} onSaved={message=>{
+      setLinking(null);void load().then(()=>setMessage(message))
+    }}/>}
     <TextKeyboard isOpen={searchKeyboard} title="Buscar artículo" value={search} onChange={value=>{setSearch(value);setPage(0)}} onConfirm={()=>setSearchKeyboard(false)} onCancel={()=>setSearchKeyboard(false)} maxLength={160}/>
   </div>
 }

@@ -11,6 +11,7 @@ export interface InventoryItem {
   id: string; product_name: string; current_stock: number; min_stock: number
   max_stock: number; cost_per_unit: number; unit?: string | null; sku?: string | null
   supplier?: string | null; recipe_count?: number
+  sale_links?: {menu_item_id:string;units_per_sale:number|string;starts_at:string}[]
 }
 export const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 export function inventoryNumber(value: unknown, fallback = NaN) {

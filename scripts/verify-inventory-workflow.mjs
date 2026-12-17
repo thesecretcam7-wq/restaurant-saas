@@ -14,11 +14,30 @@ const browser=await chromium.launch({headless:true,executablePath:process.env.EC
 try {
  async function fixture(width=1366) {
   const context=await browser.newContext({viewport:{width,height:900},hasTouch:true}),page=await context.newPage()
-  const state={items:[{id:'22222222-2222-4222-8222-222222222222',product_name:'Harina',unit:'kg',current_stock:2.5,min_stock:3,max_stock:10,cost_per_unit:1.25,supplier:'Molino'},{id:'44444444-4444-4444-8444-444444444444',product_name:'Cocacola',unit:'unidad',current_stock:12,min_stock:5,max_stock:48,cost_per_unit:.5},{id:'55555555-5555-4555-8555-555555555555',product_name:'Artículo por preparar',unit:null,current_stock:0,min_stock:0,max_stock:100,cost_per_unit:0}],gets:0,commands:[],results:new Map(),history:[],failLoads:false,loseConfirmation:false,conflict:false}
+  const state={items:[{id:'22222222-2222-4222-8222-222222222222',product_name:'Harina',unit:'kg',current_stock:2.5,min_stock:3,max_stock:10,cost_per_unit:1.25,supplier:'Molino'},{id:'44444444-4444-4444-8444-444444444444',product_name:'Cocacola',unit:'unidad',current_stock:12,min_stock:5,max_stock:48,cost_per_unit:.5},{id:'55555555-5555-4555-8555-555555555555',product_name:'Artículo por preparar',unit:null,current_stock:0,min_stock:0,max_stock:100,cost_per_unit:0}],gets:0,commands:[],results:new Map(),history:[],failLoads:false,loseConfirmation:false,conflict:false,links:[],linkPosts:[],loseLinkConfirmation:false,failLinksLoad:false}
   const errors=[];page.on('pageerror',error=>errors.push(error.message));page.setDefaultTimeout(10000)
   await page.route('**/*',async route=>{
    const req=route.request(),url=new URL(req.url())
    if(req.resourceType()==='document')return route.fulfill({contentType:'text/html',body:'<html><meta name="viewport" content="width=device-width,initial-scale=1"><body><div id="fixture"></div></body></html>'})
+   if(url.pathname.endsWith('/sale-links')) {
+    const item=state.items.find(i=>url.pathname.includes(i.id))
+    if(!item)throw Error('Wrong link inventory item')
+    if(req.method()==='GET')return route.fulfill({status:state.failLinksLoad?503:200,json:state.failLinksLoad?{error:'No se pudieron cargar los vínculos.'}:{
+      item,products:[{id:'88888888-8888-4888-8888-888888888888',name:'Cocacola',available:true,recipe_count:0},{id:'99999999-9999-4999-8999-999999999999',name:'Plato con receta',available:true,recipe_count:2}],links:state.links,
+    }})
+    if(req.method()==='POST') {
+      const body=req.postDataJSON();state.linkPosts.push(body)
+      const link={menu_item_id:body.menuItemId,inventory_id:item.id,units_per_sale:body.unitsPerSale,starts_at:new Date().toISOString()}
+      state.links=state.links.filter(l=>l.menu_item_id!==body.menuItemId);state.links.push(link)
+      item.sale_links=state.links.filter(l=>l.inventory_id===item.id)
+      if(state.loseLinkConfirmation){state.loseLinkConfirmation=false;return route.abort('failed')}
+      return route.fulfill({json:{link}})
+    }
+    if(req.method()==='DELETE') {
+      state.links=state.links.filter(l=>l.menu_item_id!==url.searchParams.get('menuItemId'));item.sale_links=state.links.filter(l=>l.inventory_id===item.id)
+      return route.fulfill({json:{ok:true}})
+    }
+   }
    if(url.pathname==='/api/inventory'&&req.method()==='GET') {state.gets++;return route.fulfill({status:state.failLoads?503:200,json:state.failLoads?{error:'Servicio no disponible'}:{inventory:state.items,country:'ES'}})}
    if(url.pathname.includes('stock-movement')&&req.method()==='GET')return route.fulfill({json:state.history})
    if(req.method()==='PUT') {
@@ -116,4 +135,36 @@ try {
  await f.dialog().getByRole('button',{name:'Guardar entrada',exact:true}).click();await f.dialog().waitFor({state:'detached'})
  if(f.state.commands.at(-1).quantity!==0.3||f.state.items[0].current_stock!==3.3)throw Error('Floating point artifacts in fractional packages')
  console.log(JSON.stringify({conflictPreserved:true,retryUsesFreshStock:true,uncertainSaveSurvivesReload:true,oneStockEntry:true,fractionalPackagesAccurate:true}));await f.finish()
+ for(const width of [390,1024,1366]) {
+  const f=await fixture(width)
+  await f.row('Cocacola').getByRole('button',{name:'Vincular al TPV',exact:true}).click()
+  await f.dialog().getByLabel('Producto del TPV',{exact:true}).waitFor()
+  await f.page.waitForFunction(()=>document.querySelector('[aria-label="Producto del TPV"]')?.value==='88888888-8888-4888-8888-888888888888')
+  const recipeOption=await f.dialog().getByRole('option',{name:'Plato con receta · Usa receta'}).evaluate(option=>({disabled:option.disabled,html:option.outerHTML}))
+  if(!recipeOption.disabled)throw Error('Ingredient recipe could also get a direct link '+JSON.stringify(recipeOption))
+  await f.dialog().getByRole('button',{name:'Teclado: Cantidad descontada por venta (ud.)',exact:true}).click()
+  const keypad=f.page.getByRole('dialog',{name:'Teclado numérico: Cantidad por venta',exact:true})
+  await keypad.getByRole('button',{name:'Limpiar',exact:true}).click();await keypad.getByRole('button',{name:'1',exact:true}).click();await keypad.getByRole('button',{name:'Confirmar',exact:true}).click()
+  await f.dialog().getByRole('button',{name:'Teclado: Buscar producto del TPV',exact:true}).click()
+  await f.page.getByRole('dialog',{name:'Teclado de texto: Buscar producto del TPV',exact:true}).getByRole('button',{name:'Listo',exact:true}).click()
+  if(await f.page.evaluate(()=>document.documentElement.scrollWidth>innerWidth))throw Error('Stock link horizontal overflow '+width)
+  await f.page.screenshot({path:'output/inventory/sale-link-'+width+'.png'})
+  await f.dialog().getByRole('button',{name:'Guardar vínculo',exact:true}).evaluate(button=>{button.click();button.click()})
+  await f.dialog().waitFor({state:'detached'})
+  await f.row('Cocacola').getByRole('button',{name:'Descuento TPV activo · Ver vínculo',exact:true}).waitFor()
+  if(f.state.linkPosts.length!==1||f.state.linkPosts[0].unitsPerSale!==1||f.state.items[1].current_stock!==12||f.state.commands.length)throw Error('Linking changed stock or saved twice')
+  await f.row('Cocacola').getByRole('button',{name:'Descuento TPV activo · Ver vínculo',exact:true}).click()
+  await f.dialog().getByRole('button',{name:'Desvincular',exact:true}).click();await f.dialog().waitFor({state:'detached'})
+  await f.row('Cocacola').getByRole('button',{name:'Vincular al TPV',exact:true}).waitFor()
+  if(f.state.items[1].current_stock!==12||f.state.commands.length)throw Error('Unlinking changed stock history')
+  console.log(JSON.stringify({width,directLink:true,virtualKeyboards:true,oneLinkSave:true,linkAndUnlinkPreserveStock:true}));await f.finish()
+ }
+ const links=await fixture(1024)
+ links.state.loseLinkConfirmation=true
+ await links.row('Cocacola').getByRole('button',{name:'Vincular al TPV',exact:true}).click()
+ await links.page.waitForFunction(()=>document.querySelector('[aria-label="Producto del TPV"]')?.value==='88888888-8888-4888-8888-888888888888')
+ await links.dialog().getByRole('button',{name:'Guardar vínculo',exact:true}).click()
+ await links.dialog().getByRole('button',{name:'Comprobar vínculo',exact:true}).click();await links.dialog().waitFor({state:'detached'})
+ if(links.state.linkPosts.length!==1||links.state.items[1].current_stock!==12)throw Error('Ambiguous link was duplicated or changed stock')
+ console.log(JSON.stringify({uncertainLinkRecheckedWithoutAnotherWrite:true}));await links.finish()
 } finally {await browser.close()}
