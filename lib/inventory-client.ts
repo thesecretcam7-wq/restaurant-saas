@@ -1,12 +1,13 @@
 import { UUID_PATTERN } from './inventory-workflow'
 
-export type InventoryCommand = { kind: 'create' | 'movement'; tenantId: string; itemId?: string; body: Record<string,any> }
+export type InventoryCommand = { kind: 'create' | 'movement' | 'product'; tenantId: string; itemId?: string; body: Record<string,any> }
 const key = (tenantId:string) => 'eccofood:inventory-pending:v1:' + tenantId
 export function pendingInventoryCommand(tenantId:string):InventoryCommand|null {
   try {
     const value=JSON.parse(localStorage.getItem(key(tenantId)) || 'null')
     if (!value || value.tenantId!==tenantId || value.body?.tenantId!==tenantId || !UUID_PATTERN.test(value.body.requestId || '')) return null
-    if (value.kind!=='create' && (value.kind!=='movement' || !UUID_PATTERN.test(value.itemId || ''))) return null
+    if (value.kind==='product') {if(!UUID_PATTERN.test(value.body.menuItemId || ''))return null}
+    else if (value.kind!=='create' && (value.kind!=='movement' || !UUID_PATTERN.test(value.itemId || ''))) return null
     return value
   } catch { return null }
 }
@@ -34,7 +35,7 @@ async function sendInventoryCommand(command:InventoryCommand) {
   try { localStorage.setItem(key(command.tenantId),JSON.stringify(command)) }
   catch { throw new InventorySaveError('No se puede guardar la referencia de esta operación en el dispositivo. Activa el almacenamiento del navegador e inténtalo de nuevo.',false) }
   try {
-    const response=await fetch(command.kind==='create'?'/api/inventory':
+    const response=await fetch(command.kind==='product'?'/api/inventory/product-stock':command.kind==='create'?'/api/inventory':
       '/api/inventory/'+command.itemId+'/stock-movement',{
       method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},
       body:JSON.stringify(command.body),signal:AbortSignal.timeout(12000),cache:'no-store',

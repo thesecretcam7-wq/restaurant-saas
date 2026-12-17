@@ -16,7 +16,7 @@ export default async function InventoryPage({ params }: Props) {
         <div>
           <p className="admin-eyebrow">Stock</p>
           <h1 className="admin-title">Inventario</h1>
-          <p className="admin-subtitle">Recibe mercancía, cuenta lo que queda y prepara la próxima compra.</p>
+          <p className="admin-subtitle">Elige un producto, añade unidades y consulta cuántas quedan.</p>
         </div>
         <span className="hidden size-12 items-center justify-center rounded-xl bg-[#15130f] text-white sm:flex">
           <Boxes className="size-5" />

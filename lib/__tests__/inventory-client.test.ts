@@ -9,6 +9,16 @@ beforeEach(()=>{
 })
 afterEach(()=>vi.unstubAllGlobals())
 describe('inventory confirmation recovery',()=>{
+ it('recovers a product entry after reload using the same product and request reference',async()=>{
+  const entry:InventoryCommand={kind:'product',tenantId,body:{tenantId,menuItemId:command.itemId,quantity:24,requestId:command.body.requestId}}
+  fetchMock.mockRejectedValueOnce(Error('Disconnected')).mockResolvedValueOnce(Response.json({updated:{id:command.itemId}}))
+  await expect(saveInventoryCommand(entry)).rejects.toMatchObject({uncertain:true})
+  expect(pendingInventoryCommand(tenantId)?.kind).toBe('product')
+  await saveInventoryCommand(pendingInventoryCommand(tenantId)!)
+  expect(fetchMock.mock.calls[1][0]).toBe('/api/inventory/product-stock')
+  expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual(entry.body)
+  expect(pendingInventoryCommand(tenantId)).toBeNull()
+ })
  it('retains an ambiguous request and resolves the exact reference after retry',async()=>{
   fetchMock.mockRejectedValueOnce(Error('Disconnected')).mockResolvedValueOnce(Response.json({updated:{id:command.itemId}}))
   await expect(saveInventoryCommand(command)).rejects.toMatchObject({uncertain:true})

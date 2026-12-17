@@ -7,6 +7,7 @@ const owner='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', inventory='33333333-3333-433
 const product='44444444-4444-4444-8444-444444444444', second='55555555-5555-4555-8555-555555555555'
 const foreignProduct='66666666-6666-4666-8666-666666666666', foreignStock='77777777-7777-4777-8777-777777777777'
 const migration=readFileSync('supabase/migrations/20261217180310_atomic_direct_inventory_sales.sql','utf8')
+const receiptMigration=readFileSync('supabase/migrations/20261217183330_simple_product_stock_receipts.sql','utf8')
 let db:PGlite
 let sequence=0
 const uuid=()=>`99999999-9999-4999-8999-${String(++sequence).padStart(12,'0')}`
@@ -35,7 +36,7 @@ beforeAll(async()=>{
     grant usage on schema auth to authenticated;
     create table tenants(id uuid primary key,owner_id uuid);
     create table menu_items(id uuid primary key,tenant_id uuid,name text);
-    create table inventory(id uuid primary key,tenant_id uuid,product_name text,sku text,unit text,current_stock numeric(12,3),min_stock numeric(12,3),max_stock numeric(12,3),cost_per_unit numeric,supplier text,updated_at timestamptz default now());
+    create table inventory(id uuid primary key default gen_random_uuid(),tenant_id uuid,product_name text,sku text,unit text,current_stock numeric(12,3),min_stock numeric(12,3),max_stock numeric(12,3),cost_per_unit numeric,supplier text,updated_at timestamptz default now());
     create table product_recipes(id uuid primary key default gen_random_uuid(),tenant_id uuid,menu_item_id uuid,inventory_id uuid,quantity numeric,unit text);
     create table orders(id uuid primary key,tenant_id uuid,order_number text,items jsonb,total numeric,tax numeric,payment_status text,status text,created_at timestamptz default clock_timestamp());
     create table stock_movements(id uuid primary key default gen_random_uuid(),tenant_id uuid,inventory_id uuid,movement_type text,quantity numeric,notes text,reference_id text,created_by text,created_at timestamptz default clock_timestamp());
@@ -50,8 +51,84 @@ beforeAll(async()=>{
     grant select,insert,update,delete on inventory,menu_items,product_recipes,stock_movements,stock_alerts,orders to service_role;
   `)
   await db.exec(migration)
+  await db.exec(receiptMigration)
 },30_000)
 afterAll(async()=>{await db?.close()})
+
+const receive=async(qty=24,request=uuid(),id=product,scope=tenant)=>{
+  await db.exec('savepoint stock_entry')
+  try{
+    const result=(await db.query<{result:any}>('select receive_product_stock($1,$2,$3,$4,$5) as result',[scope,id,qty,request,'admin'])).rows[0].result
+    await db.exec('release savepoint stock_entry');return result
+  }catch(error){await db.exec('rollback to savepoint stock_entry;release savepoint stock_entry');throw error}
+}
+describe('simple product stock entry',()=>{
+  it('reuses existing stock, adds units, enables one-unit sales and never backfills old orders',()=>isolated(async()=>{
+    await sale(3,{created:'2026-01-01T10:00:00Z'})
+    const result=await receive()
+    expect(result.updated.id).toBe(inventory);expect(await stock()).toBe(36)
+    expect(result.updated.sale_links[0].units_per_sale).toBe(1)
+    expect((await db.query('select count(*)::int as n from inventory')).rows[0].n).toBe(2)
+    await sale(2);expect(await stock()).toBe(34)
+  }))
+  it('replays the entry once even after sales and a later unlink, without re-enabling control',()=>isolated(async()=>{
+    const request=uuid();await receive(24,request);await sale(2)
+    await db.query('select unlink_inventory_sale_product($1,$2,$3)',[tenant,inventory,product])
+    const replay=await receive(24,request)
+    expect(replay.replayed).toBe(true);expect(replay.updated.sale_links).toEqual([])
+    expect(await stock()).toBe(34);expect(await movements()).toBe(2)
+    await expect(receive(23,request)).rejects.toThrow('REQUEST_REUSED')
+    await expect(receive(24,request,second)).rejects.toThrow('REQUEST_REUSED')
+  }))
+  it('creates only the stock row of an existing product, never another menu product',()=>isolated(async()=>{
+    const result=await receive(6,uuid(),second)
+    expect(result.updated.product_name).toBe('Otra presentación');expect(Number(result.updated.current_stock)).toBe(6)
+    expect(result.updated.unit).toBe('unidad')
+    expect((await db.query('select count(*)::int as n from menu_items')).rows[0].n).toBe(3)
+    expect(await stock()).toBe(12)
+  }))
+  it('prepares an untouched placeholder but refuses to guess the unit of established stock',()=>isolated(async()=>{
+    await db.query('update inventory set unit=null,current_stock=0 where id=$1',[inventory])
+    const result=await receive(5)
+    expect(result.updated.unit).toBe('unidad');expect(await stock()).toBe(5)
+    await db.query('select unlink_inventory_sale_product($1,$2,$3)',[tenant,inventory,product])
+    await db.query('update inventory set unit=null where id=$1',[inventory])
+    await expect(receive()).rejects.toThrow('ADVANCED_STOCK_CONFIG')
+    expect(await stock()).toBe(5)
+  }))
+  it('preserves ingredient recipes, special conversions and duplicate inventory rows',()=>isolated(async()=>{
+    await link(product,2)
+    await expect(receive()).rejects.toThrow('ADVANCED_STOCK_CONFIG')
+    await db.query('select unlink_inventory_sale_product($1,$2,$3)',[tenant,inventory,product])
+    await db.query('insert into product_recipes(tenant_id,menu_item_id,inventory_id,quantity) values($1,$2,$3,1)',[tenant,product,inventory])
+    await expect(receive()).rejects.toThrow('PRODUCT_HAS_RECIPE')
+    await db.query('delete from product_recipes where tenant_id=$1',[tenant])
+    await db.query('insert into inventory(tenant_id,product_name,unit,current_stock) values($1,$2,$3,0)',[tenant,'Bebida','unidad'])
+    await expect(receive()).rejects.toThrow('AMBIGUOUS_STOCK')
+    expect(await stock()).toBe(12);expect(await movements()).toBe(0)
+  }))
+  it('rolls back the new link, entry and journal together if the quantity exceeds capacity',()=>isolated(async()=>{
+    const request=uuid()
+    await expect(receive(999999999,request)).rejects.toThrow('INVALID_QUANTITY')
+    expect(await stock()).toBe(12);expect(await movements()).toBe(0)
+    expect((await db.query('select count(*)::int as n from inventory_sale_links')).rows[0].n).toBe(0)
+    expect((await db.query('select count(*)::int as n from inventory_product_receipts')).rows[0].n).toBe(0)
+  }))
+  it('rejects fractional or invalid units and products from another restaurant',()=>isolated(async()=>{
+    for(const quantity of [-1,0,1.5,NaN])await expect(receive(quantity)).rejects.toThrow('INVALID_QUANTITY')
+    await expect(receive(3,uuid(),foreignProduct)).rejects.toThrow('PRODUCT_NOT_FOUND')
+    expect(await stock()).toBe(12);expect(await movements()).toBe(0)
+    expect((await db.query('select current_stock from inventory where id=$1',[foreignStock])).rows[0].current_stock).toBe('100.000')
+  }))
+  it('does not allow public clients to call the transaction or read its request journal',async()=>{
+    const permissions=(await db.query(`select relrowsecurity,
+      has_table_privilege('authenticated','public.inventory_product_receipts','select') as can_read,
+      has_function_privilege('anon','public.receive_product_stock(uuid,uuid,numeric,uuid,text)','execute') as can_execute,
+      has_function_privilege('service_role','public.receive_product_stock(uuid,uuid,numeric,uuid,text)','execute') as service_execute
+      from pg_class where oid='public.inventory_product_receipts'::regclass`)).rows[0]
+    expect(permissions).toEqual({relrowsecurity:true,can_read:false,can_execute:false,service_execute:true})
+  })
+})
 
 describe('transactional direct stock for paid orders',()=>{
   it('deducts immediately paid POS sales once and preserves every financial field',()=>isolated(async()=>{

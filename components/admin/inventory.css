@@ -1,5 +1,7 @@
 .inventory-workspace,.inventory-overlay{--inv-bg:#171e2d;--inv-soft:#202a3b;--inv-line:#354154;--inv-text:#f1f5f9;--inv-muted:#b5c0d0;color:var(--inv-text)}
 .inventory-workspace{display:grid;gap:20px;min-width:0}
+.inventory-simple-summary{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:13px;color:var(--inv-muted)}
+.inventory-extra-create{justify-self:start}
 .inventory-workspace button,.inventory-overlay button{cursor:pointer;touch-action:manipulation}
 .inventory-workspace button:disabled,.inventory-overlay button:disabled{opacity:.5;cursor:not-allowed}
 .inventory-workspace button:focus-visible,.inventory-overlay :is(button,input,select,summary):focus-visible{outline:3px solid #f9bf62;outline-offset:3px}
