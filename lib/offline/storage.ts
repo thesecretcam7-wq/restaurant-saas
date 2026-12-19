@@ -145,6 +145,37 @@ export class OfflineStorage {
     return this.dbPromise
   }
 
+  async readPOSTableJournal<T>(tenantId: string): Promise<T | null> {
+    const db = await this.getDB()
+    return new Promise((resolve, reject) => {
+      const request = db.transaction(STORES.TENANT_CONFIG, 'readonly').objectStore(STORES.TENANT_CONFIG).get('pos-table-journal:' + tenantId)
+      request.onsuccess = () => resolve(request.result?.tenantId === tenantId ? request.result.value : null)
+      request.onerror = () => reject(request.error)
+    })
+  }
+
+  // One transaction serializes edits/acknowledgements across tabs. Resolve only
+  // after commit, so the cart is never cleared on an uncommitted local write.
+  async updatePOSTableJournal<T>(tenantId: string, change: (previous: T | null) => T): Promise<T> {
+    const db = await this.getDB(), key = 'pos-table-journal:' + tenantId
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction(STORES.TENANT_CONFIG, 'readwrite'), store = transaction.objectStore(STORES.TENANT_CONFIG)
+      let next: T
+      let changeError: unknown
+      transaction.oncomplete = () => resolve(next)
+      transaction.onabort = transaction.onerror = () => reject(changeError || transaction.error || new Error('No se pudo guardar la mesa en este dispositivo.'))
+      const request = store.get(key)
+      request.onsuccess = () => {
+        try {
+          const previous = request.result?.tenantId === tenantId ? request.result.value : null
+          const before = JSON.stringify(previous)
+          next = change(previous)
+          if (before !== JSON.stringify(next)) store.put({ key, tenantId, value: next })
+        } catch (error) { changeError = error; transaction.abort() }
+      }
+    })
+  }
+
   /**
    * Save order to local storage
    */

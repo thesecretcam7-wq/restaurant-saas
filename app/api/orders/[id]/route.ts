@@ -194,9 +194,9 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       .eq('id', orderId)
       .single()
 
-    let existingResult = await fetchExistingOrder('id, tenant_id, order_number, status, payment_status, payment_method, payment_breakdown, total, notes, items')
+    let existingResult = await fetchExistingOrder('id, tenant_id, order_number, status, payment_status, payment_method, payment_breakdown, total, notes, items, updated_at')
     if (existingResult.error && isMissingPaymentBreakdownColumn(existingResult.error)) {
-      existingResult = await fetchExistingOrder('id, tenant_id, order_number, status, payment_status, payment_method, total, notes, items')
+      existingResult = await fetchExistingOrder('id, tenant_id, order_number, status, payment_status, payment_method, total, notes, items, updated_at')
     }
 
     const existingOrder = existingResult.data as any
@@ -220,6 +220,11 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     if (isTableCartEdit && (existingOrder.payment_status === 'paid' || payment_status === 'paid' || existingOrder.status === 'cancelled')) {
       return tableEditConflict()
     }
+    const expectedTableVersion = body.table_expected_updated_at
+    if (expectedTableVersion !== undefined && (!isTableCartEdit || typeof expectedTableVersion !== 'string' || !Number.isFinite(Date.parse(expectedTableVersion)))) {
+      return NextResponse.json({ error: 'Versión de mesa no válida' }, { status: 400 })
+    }
+    if (isTableCartEdit && expectedTableVersion !== undefined && Date.parse(expectedTableVersion) !== Date.parse(existingOrder.updated_at)) return tableEditConflict()
 
     const updateData: Record<string, any> = { updated_at: new Date().toISOString() }
     const previousPaymentMethod = normalizePaymentMethod(existingOrder.payment_method) || existingOrder.payment_method || null
@@ -344,6 +349,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
         .eq('id', orderId).eq('tenant_id', existingOrder.tenant_id)
       // Check in the UPDATE as well: payment can finish after the initial read.
       if (isTableCartEdit) query = query.or('payment_status.is.null,payment_status.eq.pending').neq('status', 'cancelled')
+      if (isTableCartEdit && expectedTableVersion !== undefined) query = query.eq('updated_at', expectedTableVersion)
       return query.select().maybeSingle()
     }
 

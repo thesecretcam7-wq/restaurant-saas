@@ -58,6 +58,21 @@ describe('paid table receipts survive stale cart edits', () => {
     expect((await patch({ table_cart_edit: true, items: [], total: 0 })).status).toBe(200)
     expect(m.update).toHaveBeenCalledWith(expect.objectContaining({ total: 0, items: [] }))
   })
+  it('rejects an obsolete offline edit before writing or moving stock', async () => {
+    m.existing.updated_at = '2026-12-19T11:00:00Z'
+    expect((await patch({ table_cart_edit: true, table_expected_updated_at: '2026-12-19T10:00:00Z', items: [] })).status).toBe(409)
+    expect(m.update).not.toHaveBeenCalled()
+    expect(m.stock).not.toHaveBeenCalled()
+  })
+  it('compares the exact cloud version atomically when saving an offline edit', async () => {
+    m.existing.updated_at = '2026-12-19T10:00:00.123456Z'
+    expect((await patch({ table_cart_edit: true, table_expected_updated_at: m.existing.updated_at, items: [] })).status).toBe(200)
+    expect(m.eq).toHaveBeenCalledWith('updated_at', m.existing.updated_at)
+  })
+  it('rejects malformed expected versions', async () => {
+    expect((await patch({ table_cart_edit: true, table_expected_updated_at: 'invalid', items: [] })).status).toBe(400)
+    expect(m.update).not.toHaveBeenCalled()
+  })
   it('still permits payment and explicit receipt payment corrections', async () => {
     m.existing.payment_status = 'paid'
     m.existing.payment_method = 'cash'

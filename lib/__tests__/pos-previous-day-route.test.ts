@@ -3,7 +3,7 @@ import { NextRequest } from 'next/server'
 import { POST } from '@/app/api/orders/route'
 import { TenantAuthError } from '@/lib/tenant-api-auth'
 
-const mocks = vi.hoisted(() => ({ access: vi.fn(), inserts: vi.fn(), tables: vi.fn(), after: [] as (() => Promise<unknown>)[], settingsError: null as null | { message: string } }))
+const mocks = vi.hoisted(() => ({ access: vi.fn(), inserts: vi.fn(), tables: vi.fn(), after: [] as (() => Promise<unknown>)[], settingsError: null as null | { message: string }, offlineLookupError: null as null | { message: string; code?: string } }))
 vi.mock('next/server', async original => ({ ...await original<typeof import('next/server')>(), after: (fn: () => Promise<unknown>) => mocks.after.push(fn) }))
 vi.mock('@/lib/checkPlan', () => ({ canCreateOrder: async () => ({ allowed: true }) }))
 vi.mock('@/lib/csrf', () => ({ verifyCSRFToken: async () => true, sendCSRFErrorResponse: vi.fn() }))
@@ -23,7 +23,7 @@ vi.mock('@/lib/supabase/server', () => ({ createServiceClient: () => ({ from(tab
         : table === 'restaurant_settings' ? { timezone: 'America/Bogota', country: 'CO', tax_rate: 0, kds_enabled: true }
           : table === 'menu_items' ? [{ id: 'product', name: 'Cafe', price: 10, available: true }]
             : table === 'orders' && row ? { id: 'created-order', ...row } : [],
-      error: table === 'restaurant_settings' ? mocks.settingsError : null,
+      error: table === 'restaurant_settings' ? mocks.settingsError : table === 'orders' && !row ? mocks.offlineLookupError : null,
       count: 0,
     }))
     return () => q
@@ -36,7 +36,7 @@ const request = (overrides = {}) => new NextRequest('https://example.com/api/ord
 })
 beforeEach(() => {
   vi.clearAllMocks(); vi.useFakeTimers(); vi.setSystemTime(new Date('2026-11-01T16:00:00Z'))
-  mocks.after.length = 0; mocks.settingsError = null; mocks.access.mockResolvedValue({ type: 'staff', staffId: 'cashier', role: 'cajero' })
+  mocks.after.length = 0; mocks.settingsError = null; mocks.offlineLookupError = null; mocks.access.mockResolvedValue({ type: 'staff', staffId: 'cashier', role: 'cajero' })
 })
 afterEach(() => vi.useRealTimers())
 
@@ -93,5 +93,22 @@ describe('previous-day order registration', () => {
   it.each(['invalid','2030-01-01T00:00:00Z'])('does not insert an offline sale with an invalid date %s', async offlineCreatedAt => {
     expect((await POST(request({source:'pos-offline',offlineClientId:'local-fixture',offlineCreatedAt,businessDateMode:undefined,businessDate:undefined}))).status).toBe(400)
     expect(mocks.inserts).not.toHaveBeenCalled()
+  })
+  it('creates offline tables as unpaid commands, preserving their idempotency key and original date', async () => {
+    expect((await POST(request({ source: 'pos-offline', offlineTable: true, paymentMethod: null, deliveryType: 'dine-in', tableNumber: 1,
+      offlineClientId: '19ce5209-692c-49f4-a498-94db599e4c4a', offlineCreatedAt: '2026-10-31T23:00:00Z', businessDateMode: undefined, businessDate: undefined }))).status).toBe(200)
+    expect(mocks.inserts.mock.calls.find(([table]) => table === 'orders')?.[1]).toMatchObject({
+      payment_status: 'pending', offline_client_id: '19ce5209-692c-49f4-a498-94db599e4c4a', table_number: 1, created_at: '2026-10-31T23:00:00.000Z',
+    })
+  })
+  it.each([{ message: 'Unavailable' }, { message: 'offline_client_id does not exist', code: '42703' }])('fails closed without inserting a duplicate when the table reference cannot be verified: %j', async error => {
+    const body = { source: 'pos-offline', offlineTable: true, paymentMethod: null, deliveryType: 'dine-in', tableNumber: 1,
+      offlineClientId: error.code ? 'd823f704-197f-411e-824a-e7c3d933e379' : 'd823f704-197f-411e-824a-e7c3d933e378', offlineCreatedAt: '2026-10-31T23:00:00Z', businessDateMode: undefined, businessDate: undefined }
+    mocks.offlineLookupError = error
+    expect((await POST(request(body))).status).toBe(503)
+    expect((await POST(request(body))).status).toBe(503)
+    expect(mocks.inserts).not.toHaveBeenCalled()
+    mocks.offlineLookupError = null
+    expect((await POST(request(body))).status).toBe(200)
   })
 })

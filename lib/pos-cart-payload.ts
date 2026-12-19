@@ -13,7 +13,7 @@ export const persistedCartSchema = z.object({
   payment_method: z.enum(['cash','stripe','mixed']).default('cash'), pos_mode: z.enum(['simple','table']).default('simple'),
   selected_staff_id: z.string().uuid().nullable().default(null), selected_staff_name: z.string().max(200).nullable().default(null),
   selected_table_id: z.string().uuid().nullable().default(null), selected_table_number: z.number().int().min(0).max(100000).nullable().default(null),
-  cart_context: z.object({version:z.literal(1),billingOrderIds:z.array(z.string().min(1).max(160)).max(1000),loadedOrderId:z.string().min(1).max(160).nullable(),readonly:z.boolean().optional()}).nullable().default(null),
+  cart_context: z.object({version:z.literal(1),draftId:z.string().uuid().optional(),billingOrderIds:z.array(z.string().min(1).max(160)).max(1000),loadedOrderId:z.string().min(1).max(160).nullable(),readonly:z.boolean().optional()}).nullable().default(null),
 })
 export function normalizeCartPayload(input: any, tenantId: string, sessionId: string) {
   if (!input || (input.tenant_id && input.tenant_id !== tenantId) || (input.cart_session_id && input.cart_session_id !== sessionId)) throw new Error('Invalid cart scope')

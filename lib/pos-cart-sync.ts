@@ -1,6 +1,7 @@
 import type { createClient } from '@supabase/supabase-js';
 
 export interface CartData {
+  draftId?: string;
   items: Array<{
     menu_item_id: string;
     name: string;
@@ -108,7 +109,7 @@ export async function saveCartToSupabase(
           selected_staff_name: cartData.selectedStaffName || null,
           selected_table_id: cartData.selectedTableId || null,
           selected_table_number: cartData.selectedTableNumber || null,
-          cart_context: { version: 1, billingOrderIds: cartData.billingOrderIds || [], loadedOrderId: cartData.loadedOrderId || null },
+          cart_context: { version: 1, draftId: cartData.draftId, billingOrderIds: cartData.billingOrderIds || [], loadedOrderId: cartData.loadedOrderId || null },
         })
         .eq('id', existingCart.id)
         .eq('tenant_id', tenantId)
@@ -137,7 +138,7 @@ export async function saveCartToSupabase(
           selected_staff_name: cartData.selectedStaffName || null,
           selected_table_id: cartData.selectedTableId || null,
           selected_table_number: cartData.selectedTableNumber || null,
-          cart_context: { version: 1, billingOrderIds: cartData.billingOrderIds || [], loadedOrderId: cartData.loadedOrderId || null },
+          cart_context: { version: 1, draftId: cartData.draftId, billingOrderIds: cartData.billingOrderIds || [], loadedOrderId: cartData.loadedOrderId || null },
         });
 
       if (!error) rememberWrite();
@@ -171,6 +172,7 @@ export async function loadCartFromSupabase(
     if (error || !cart) return null;
 
     return {
+      draftId: typeof cart.cart_context?.draftId === 'string' ? cart.cart_context.draftId : undefined,
       items: cart.items || [],
       discount: cart.discount || 0,
       discountCode: cart.discount_code || '',

@@ -24,6 +24,7 @@ type OfflineOrderInsertDeferred = {
   promise: Promise<OfflineOrderInsertLockResult>
   resolve: (result: OfflineOrderInsertLockResult) => void
   reject: (error: unknown) => void
+  isSettled: () => boolean
 }
 
 const offlineOrderInsertLocks = new Map<string, Promise<OfflineOrderInsertLockResult>>()
@@ -31,17 +32,21 @@ const CASH_CLOSING_LOOKUP_PAGE_SIZE = 1000
 const CASH_CLOSING_LOOKUP_BATCH_SIZE = 100
 
 function createOfflineOrderInsertDeferred(): OfflineOrderInsertDeferred {
+  let settled = false
   let resolveDeferred!: (result: OfflineOrderInsertLockResult) => void
   let rejectDeferred!: (error: unknown) => void
   const promise = new Promise<OfflineOrderInsertLockResult>((resolve, reject) => {
     resolveDeferred = resolve
     rejectDeferred = reject
   })
+  // A failed first request may have no waiter yet.
+  void promise.catch(() => {})
 
   return {
     promise,
-    resolve: resolveDeferred,
-    reject: rejectDeferred,
+    resolve: result => { settled = true; resolveDeferred(result) },
+    reject: error => { settled = true; rejectDeferred(error) },
+    isSettled: () => settled,
   }
 }
 
@@ -215,6 +220,7 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
+  let releasePendingOfflineInsert: (() => void) | undefined
   try {
     // Rate limiting
     const ip = getClientIp(request)
@@ -561,6 +567,12 @@ export async function POST(request: NextRequest) {
       .gte('created_at', todayStart.toISOString())
     const displayNumber = (todayCount ?? 0) + 1
 
+    const isOfflineTable = body.offlineTable === true
+    if (isOfflineTable && (source !== 'pos-offline' || normalizedDeliveryType !== 'dine-in' || normalizedPaymentMethod
+      || !Number.isInteger(normalizedTableNumber) || normalizedTableNumber <= 0 || typeof offlineClientId !== 'string'
+      || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(offlineClientId) || !offlineCreatedAt)) {
+      return NextResponse.json({ error: 'La comanda local debe identificar una mesa pendiente y su referencia.' }, { status: 400 })
+    }
     const safeOfflineClientId = source === 'pos-offline' && typeof offlineClientId === 'string'
       ? offlineClientId.trim().slice(0, 80)
       : ''
@@ -590,17 +602,28 @@ export async function POST(request: NextRequest) {
     }
 
     let offlineInsertDeferred: OfflineOrderInsertDeferred | null = null
+    const unavailableOfflineTable = (message: string) => {
+      offlineInsertDeferred?.reject(new Error(message))
+      if (offlineLockKey) offlineOrderInsertLocks.delete(offlineLockKey)
+      return NextResponse.json({ error: message }, { status: 503 })
+    }
 
     if (offlineLockKey) {
       offlineInsertDeferred = createOfflineOrderInsertDeferred()
       offlineOrderInsertLocks.set(offlineLockKey, offlineInsertDeferred.promise)
+      const deferred = offlineInsertDeferred
+      releasePendingOfflineInsert = () => {
+        if (deferred.isSettled()) return
+        deferred.reject(new Error('No se confirmó la creación del pedido.'))
+        if (offlineOrderInsertLocks.get(offlineLockKey) === deferred.promise) offlineOrderInsertLocks.delete(offlineLockKey)
+      }
     }
 
     const orderNotes = [
       normalizedNotes || null,
       safeOfflineClientId ? `ID offline ${safeOfflineClientId}` : null,
       previousDayAuditNote || (registeringPreviousOpenPeriod ? 'Venta registrada manualmente en turno anterior desde TPV' : null),
-      offlineSaleCreatedAt ? `Venta local del ${offlineSaleCreatedAt} sincronizada desde TPV el ${new Date().toISOString()}` : null,
+      offlineSaleCreatedAt ? `${isOfflineTable ? 'Comanda' : 'Venta'} local del ${offlineSaleCreatedAt} sincronizada desde TPV el ${new Date().toISOString()}` : null,
     ].filter(Boolean).join(' | ') || null
 
     const isImmediatePaidPOSOrder = (source === 'pos' || source === 'pos-offline') && Boolean(normalizedPaymentMethod)
@@ -617,6 +640,9 @@ export async function POST(request: NextRequest) {
 
       if (existingOfflineError && !isMissingOfflineClientIdColumn(existingOfflineError)) {
         console.error('[orders POST] offline idempotency lookup error:', existingOfflineError.message)
+        if (isOfflineTable) return unavailableOfflineTable('No se pudo comprobar la referencia de la mesa. Se conserva localmente.')
+      } else if (existingOfflineError && isOfflineTable) {
+        return unavailableOfflineTable('No se puede sincronizar la mesa con seguridad. Se conserva localmente.')
       } else if (existingOfflineOrder?.id) {
         offlineInsertDeferred?.resolve({
           orderId: existingOfflineOrder.id,
@@ -673,6 +699,7 @@ export async function POST(request: NextRequest) {
 
     let insertResult = await insertOrder(orderData)
     if (insertResult.error && isMissingOfflineClientIdColumn(insertResult.error)) {
+      if (isOfflineTable) return unavailableOfflineTable('No se puede confirmar la mesa sin su referencia. Se conserva localmente.')
       const fallbackOrderData = { ...orderData }
       delete fallbackOrderData.offline_client_id
       insertResult = await insertOrder(fallbackOrderData)
@@ -863,5 +890,7 @@ export async function POST(request: NextRequest) {
     }
     console.error('[orders POST] unexpected error:', err)
     return NextResponse.json({ error: 'Error interno' }, { status: 500 })
+  } finally {
+    releasePendingOfflineInsert?.()
   }
 }

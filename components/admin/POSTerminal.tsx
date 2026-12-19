@@ -39,6 +39,7 @@ import { getRestaurantTimeZone } from '@/lib/restaurant-time';
 import { partitionPOSTableOrders } from '@/lib/pos-table-period';
 import { decodePOSCartState, encodePOSCartState } from '@/lib/pos-cart-state';
 import type { CartData } from '@/lib/pos-cart-sync';
+import { createLocalTableDraftId, cacheTableOrders, getLocalTableState, hasTransferredTableDraft, hasPendingTableEdits, retireLocalTableOrders, projectTableCart, saveLocalTableOrder, saveLocalTableEdits, syncLocalTableOrders, type LocalTableOrder } from '@/lib/offline/pos-tables';
 
 interface MenuItem {
   id: string;
@@ -124,6 +125,11 @@ interface IncomingOrder {
 }
 
 interface DineInOrder {
+  updated_at?: string;
+  offline_client_id?: string | null;
+  local_pending?: boolean;
+  subtotal?: number;
+  tax?: number;
   id: string;
   order_number: string;
   table_number: number | null;
@@ -806,6 +812,15 @@ export function POSTerminal({
   const cashClosingRefreshInFlightRef = useRef(false);
   const paymentInFlightRef = useRef(false);
   const sendToTableInFlightRef = useRef(false);
+  const cartDraftIdRef = useRef<string>('');
+  const tableViewTenantRef = useRef<string | null>(tenantId);
+  tableViewTenantRef.current = tenantId;
+  useEffect(() => {
+    tableViewTenantRef.current = tenantId;
+    return () => { tableViewTenantRef.current = null; };
+  }, [tenantId]);
+  const [tableSyncWarning, setTableSyncWarning] = useState('');
+  const [tableConflicts, setTableConflicts] = useState<Awaited<ReturnType<typeof getLocalTableState>>['conflicts']>([]);
   const tableCartSyncInFlightRef = useRef(false);
   const tableCartSyncVersionRef = useRef(0);
   const touchTextResolverRef = useRef<((value: string | null) => void) | null>(null);
@@ -1180,7 +1195,8 @@ export function POSTerminal({
 
   const refreshOfflinePendingCount = useCallback(async () => {
     try {
-      setOfflinePendingCount(await countPendingPOSOrders(tenantId));
+      const [sales, tables] = await Promise.all([countPendingPOSOrders(tenantId), getLocalTableState(tenantId)]);
+      setOfflinePendingCount(sales + tables.pending);
     } catch (error) {
       console.error('Error counting offline POS orders:', error);
     }
@@ -1327,9 +1343,15 @@ export function POSTerminal({
     let success = false;
     try {
       // Checking an empty queue needs no cloud, security token or catalog read.
-      const remaining = await countPendingPOSOrders(tenantId);
+      const [salesPending, tablesPending] = await Promise.all([countPendingPOSOrders(tenantId), getLocalTableState(tenantId)]);
+      const remaining = salesPending + tablesPending.pending;
       setOfflinePendingCount(remaining);
       if (remaining === 0) {
+        success = true;
+        return;
+      }
+      if (!salesPending && tablesPending.pending === tablesPending.conflicts.length) {
+        applyLocalTableState(tablesPending);
         success = true;
         return;
       }
@@ -1341,13 +1363,16 @@ export function POSTerminal({
       setIsOnline(true);
       const csrfToken = await getFreshCSRFToken();
 
-      const result = await syncOfflinePOSOrders(tenantId, csrfToken);
+      const tables = await syncLocalTableOrders(tenantId, csrfToken);
+      applyLocalTableState(await getLocalTableState(tenantId));
+      const sales = salesPending ? await syncOfflinePOSOrders(tenantId, csrfToken) : { synced: 0, remaining: 0, errors: [] };
+      const result = { synced: sales.synced + tables.synced, remaining: sales.remaining + tables.remaining, errors: [...tables.errors, ...sales.errors] };
       setOfflinePendingCount(result.remaining);
       success = result.errors.length === 0;
 
       if (showToast && result.synced > 0) {
         setToast({
-          message: `${result.synced} venta${result.synced > 1 ? 's' : ''} offline sincronizada${result.synced > 1 ? 's' : ''}`,
+          message: `${result.synced} cambio${result.synced > 1 ? 's' : ''} sincronizado${result.synced > 1 ? 's' : ''}`,
           type: result.errors.length > 0 ? 'error' : 'success',
         });
       } else if (showToast && result.errors.length > 0) {
@@ -1425,6 +1450,7 @@ export function POSTerminal({
     getFreshCSRFToken(true).catch(() => {});
     fetchMenuData();
     restoreCart();
+    void getLocalTableState(tenantId).then(applyLocalTableState).catch(console.error);
     refreshOfflinePendingCount();
     connectivityStateRef.current.refreshTodayReservations();
   }, [tenantId, getFreshCSRFToken, refreshOfflinePendingCount]);
@@ -2205,7 +2231,10 @@ export function POSTerminal({
   }
 
   async function restoreLinkedTableCart(saved: CartData, restoreVersion: number) {
-    const ids = [...new Set(saved.billingOrderIds || [])];
+    const local = await getLocalTableState(tenantId);
+    if (cartRestoreVersionRef.current !== restoreVersion) return;
+    const ids = [...new Set((saved.billingOrderIds || []).map(id => local.aliases[id] || id))];
+    const cached = local.orders.filter(order => ids.includes(order.id)) as DineInOrder[];
     setCart(saved.items);
     setBillingOrderIds(ids);
     setSelectedTableNumber(saved.selectedTableNumber);
@@ -2213,13 +2242,20 @@ export function POSTerminal({
     setCartRecoveryRequired(true);
     if (!ids.length) return;
     try {
+      if (!navigator.onLine || ids.some(id => id.startsWith('local-table:')) || await hasPendingTableEdits(tenantId, ids)) {
+        if (cached.length !== ids.length) throw Error('No se encontró la copia local completa de esta mesa.');
+        applyLocalTableState(local);
+        loadTableToCart(cached);
+        return;
+      }
       const { data, error } = await supabase.from('orders')
-        .select('id, order_number, table_number, waiter_name, notes, total, payment_status, status, created_at, items')
+        .select('id, order_number, table_number, waiter_name, notes, total, subtotal, tax, payment_status, status, created_at, updated_at, offline_client_id, items')
         .eq('tenant_id', tenantId).in('id', ids).retry(false).abortSignal(AbortSignal.timeout(8000));
       if (cartRestoreVersionRef.current !== restoreVersion) return;
       if (error || !data || data.length !== ids.length) throw new Error('No se pudo verificar la cuenta de mesa. Reintenta con conexión.');
       const pending = (data as DineInOrder[]).filter(order => order.payment_status === 'pending' && order.status !== 'cancelled');
       if (pending.length === 0) {
+        await retireLocalTableOrders(tenantId, ids);
         resetCurrentCartForNextCustomer();
         setToast({ message: 'Esta cuenta ya está cobrada o anulada. No se vuelve a cargar.', type: 'success' });
         return;
@@ -2228,6 +2264,12 @@ export function POSTerminal({
       loadTableToCart(pending);
       setToast({ message: 'Cuenta de mesa recuperada y verificada', type: 'success' });
     } catch (error) {
+      if (cartRestoreVersionRef.current === restoreVersion && cached.length === ids.length) {
+        applyLocalTableState(local);
+        loadTableToCart(cached);
+        setToast({ message: 'Mesa recuperada de este TPV. El cobro requiere confirmar la conexión.', type: 'success' });
+        return;
+      }
       if (cartRestoreVersionRef.current === restoreVersion) setToast({ message: error instanceof Error ? error.message : 'Revisa la conexión para recuperar la mesa', type: 'error' });
     }
   }
@@ -2236,6 +2278,13 @@ export function POSTerminal({
     const restoreVersion = cartRestoreVersionRef.current;
     try {
       const savedState = decodePOSCartState(localStorage.getItem(`pos-cart-state-${tenantId}`));
+      if (savedState?.draftId && await hasTransferredTableDraft(tenantId, savedState.draftId)) {
+        localStorage.setItem(`pos-cart-cleared-${tenantId}`, String(Date.now()));
+        localStorage.removeItem(`pos-cart-state-${tenantId}`);
+        localStorage.removeItem(`pos-cart-${tenantId}`);
+        return;
+      }
+      cartDraftIdRef.current = savedState?.draftId || createLocalTableDraftId();
       const legacyCart = localStorage.getItem(`pos-cart-${tenantId}`);
       const explicitlyCleared = Boolean(localStorage.getItem(`pos-cart-cleared-${tenantId}`));
       if (savedState?.items.length) {
@@ -2267,6 +2316,11 @@ export function POSTerminal({
       if (explicitlyCleared) return;
       const remote = await loadCartFromSupabase(tenantId, cartClient);
       if (!remote || cartRestoreVersionRef.current !== restoreVersion) return;
+      if (remote.draftId && await hasTransferredTableDraft(tenantId, remote.draftId)) {
+        localStorage.setItem(`pos-cart-cleared-${tenantId}`, String(Date.now()));
+        return;
+      }
+      if (remote.draftId) cartDraftIdRef.current = remote.draftId;
       if (remote.billingOrderIds?.length || remote.posMode === 'table') {
         await restoreLinkedTableCart(remote, restoreVersion);
         return;
@@ -2304,6 +2358,7 @@ export function POSTerminal({
       // Save to localStorage (quick)
       if (cart.length > 0) {
         localStorage.setItem(`pos-cart-state-${tenantId}`, encodePOSCartState({
+          draftId: cartDraftIdRef.current || (cartDraftIdRef.current = createLocalTableDraftId()),
           items: cart, discount, discountCode, paymentMethod, posMode, selectedStaffId,
           selectedStaffName, selectedTableId, selectedTableNumber, tip, taxRate,
           billingOrderIds, loadedOrderId: loadedOrderId || undefined,
@@ -2327,6 +2382,7 @@ export function POSTerminal({
 
     if (tenantId && isOnline && (cart.length > 0 || shouldAbandonRemoteCart)) {
       const cartData = {
+        draftId: cartDraftIdRef.current,
         items: cart,
         billingOrderIds,
         loadedOrderId: loadedOrderId || undefined,
@@ -2542,10 +2598,11 @@ export function POSTerminal({
     return false;
   }
 
-  function rememberLocallyClosedDineInOrders(orderIds: string[]) {
+  async function rememberLocallyClosedDineInOrders(orderIds: string[]) {
     const uniqueOrderIds = [...new Set(orderIds.filter(Boolean))];
     if (uniqueOrderIds.length === 0) return;
 
+    await retireLocalTableOrders(tenantId, uniqueOrderIds).catch(error => console.error("Table cache retirement failed:", error));
     const expiresAt = Date.now() + POS_DINE_IN_LOCAL_CLOSE_SUPPRESS_MS;
     uniqueOrderIds.forEach((orderId) => locallyClosedDineInOrderIdsRef.current.set(orderId, expiresAt));
     const closedOrderIds = new Set(uniqueOrderIds);
@@ -2576,7 +2633,7 @@ export function POSTerminal({
       dineInOrdersFetchInFlightRef.current = true;
       const { data, error } = await supabase
         .from('orders')
-        .select('id, order_number, table_number, waiter_name, notes, total, payment_status, status, created_at, items')
+        .select('id, order_number, table_number, waiter_name, notes, total, subtotal, tax, payment_status, status, created_at, updated_at, offline_client_id, items')
         .eq('tenant_id', tenantId)
         .eq('delivery_type', 'dine-in')
         .eq('payment_status', 'pending')
@@ -2592,11 +2649,17 @@ export function POSTerminal({
         return;
       }
       if (!error && data) {
-        const mapped = filterLocallyClosedDineInOrders(
+        const remote = filterLocallyClosedDineInOrders(
           (data as DineInOrder[]).filter((order) =>
             (order.items || []).some((item) => getOrderItemQty(item) > 0)
           )
         );
+        const local = await cacheTableOrders(tenantId, remote);
+        if (readVersion !== dineInMutationVersionRef.current) { dineInRefreshRequestedRef.current = true; return; }
+        const mapped = filterLocallyClosedDineInOrders(local.orders as DineInOrder[]);
+        setTableSyncWarning(local.errors[0] || '');
+        setTableConflicts(local.conflicts);
+        setBillingOrderIds(current => current.some(id => local.aliases[id] && local.aliases[id] !== id) ? current.map(id => local.aliases[id] || id) : current);
         const tableSyncState = latestTableSyncStateRef.current;
         const activeBillingOrderIds = new Set(tableSyncState.billingOrderIds);
         const activeTableNumber = tableSyncState.selectedTableNumber;
@@ -2768,7 +2831,7 @@ export function POSTerminal({
 
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || 'No se pudo anular el item');
-      if (isEmptyOrder) rememberLocallyClosedDineInOrders([orderId]);
+      if (isEmptyOrder) await rememberLocallyClosedDineInOrders([orderId]);
 
       setToast({
         message: isEmptyOrder ? 'Comanda vacia anulada' : 'Item anulado',
@@ -3079,332 +3142,76 @@ export function POSTerminal({
     setShowManualItemPriceKeyboard(true);
   }
 
+  function applyLocalTableState(state: Awaited<ReturnType<typeof getLocalTableState>>) {
+    if (tableViewTenantRef.current !== tenantId) return;
+    setDineInOrders(filterLocallyClosedDineInOrders(state.orders as DineInOrder[]));
+    setBillingOrderIds(current => current.some(id => state.aliases[id] && state.aliases[id] !== id) ? current.map(id => state.aliases[id] || id) : current);
+    latestTableSyncStateRef.current = {
+      ...latestTableSyncStateRef.current,
+      dineInOrders: filterLocallyClosedDineInOrders(state.orders as DineInOrder[]),
+      billingOrderIds: latestTableSyncStateRef.current.billingOrderIds.map(id => state.aliases[id] || id),
+    };
+    setTableSyncWarning(state.errors[0] || '');
+    setTableConflicts(state.conflicts);
+  }
+
   async function syncLoadedTableCart(nextCart: CartItem[], successMessage: string, persistedState?: typeof latestTableSyncStateRef.current) {
     if (paymentInFlightRef.current) return;
-    const tableSyncVersion = tableCartSyncVersionRef.current;
-    const tableSyncState = persistedState || latestTableSyncStateRef.current;
-    let queuedSyncSource = tableSyncState;
-    const activeBillingOrderIds = [...tableSyncState.billingOrderIds];
-    const activeDineInOrders = tableSyncState.dineInOrders;
-    const activeSelectedTableNumber = tableSyncState.selectedTableNumber;
-
-    if (splitBillMode || (activeBillingOrderIds.length === 0 && !activeSelectedTableNumber)) {
-      setCart(nextCart);
-      return;
-    }
-
+    const version = tableCartSyncVersionRef.current;
+    const previous = persistedState || latestTableSyncStateRef.current;
+    if (splitBillMode || !previous.billingOrderIds.length) { setCart(nextCart); return; }
     if (tableCartSyncInFlightRef.current) {
-      setTableCartSaving(true);
       setCart(nextCart);
-      applyOptimisticTableCart(nextCart, activeSelectedTableNumber, activeBillingOrderIds);
-      latestTableSyncStateRef.current = {
-        ...latestTableSyncStateRef.current,
-        cart: cloneCartItems(nextCart),
-      };
-      pendingTableCartSyncRef.current = {
-        nextCart: cloneCartItems(nextCart),
-        successMessage,
-        version: tableSyncVersion,
-      };
+      pendingTableCartSyncRef.current = { nextCart: cloneCartItems(nextCart), successMessage, version };
       return;
     }
-
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      setToast({ message: 'Para modificar una mesa abierta necesitas internet', type: 'error' });
-      return;
-    }
-
-    const previousCart = cloneCartItems(tableSyncState.cart);
-    const previousDineInOrders = activeDineInOrders;
-    const previousBillingOrderIds = [...activeBillingOrderIds];
-    const previousLoadedTableBaseCart = tableSyncState.loadedTableBaseCart ? cloneCartItems(tableSyncState.loadedTableBaseCart) : null;
-    const desiredQuantities = getPOSItemQuantities(nextCart);
-
-    let nextTableOrders: DineInOrder[] = [];
-    const nextBillingOrderIds: string[] = [];
-
-    for (const orderId of activeBillingOrderIds) {
-      const tableOrder = activeDineInOrders.find((order) => order.id === orderId);
-      if (!tableOrder) continue;
-
-      const nextItems = ((tableOrder.items || [])
-        .map((item) => {
-          const key = getOrderItemKey(item);
-          const qty = getOrderItemQty(item);
-          const keepQty = Math.min(qty, Math.max(0, desiredQuantities.get(key) || 0));
-          desiredQuantities.set(key, Math.max(0, (desiredQuantities.get(key) || 0) - keepQty));
-          return keepQty > 0 ? { ...item, qty: keepQty, quantity: keepQty } : null;
-        })
-        .filter(Boolean)) as DineInOrder['items'];
-
-      const nextSubtotal = getOrderItemsTotal(nextItems);
-      const nextTax = calculateTaxAmount(nextSubtotal, taxRate, taxIncluded);
-      const nextTotal = nextSubtotal + (taxIncluded ? 0 : nextTax);
-      const isEmptyOrder = nextItems.length === 0;
-
-      const nextOrder = {
-        ...tableOrder,
-        items: nextItems,
-        total: nextTotal,
-        status: isEmptyOrder ? 'cancelled' : tableOrder.status,
-      } as DineInOrder;
-
-      if (!isEmptyOrder) {
-        nextTableOrders.push(nextOrder);
-        nextBillingOrderIds.push(orderId);
-      }
-    }
-
-    const extraItems = takePOSItemQuantities(nextCart, desiredQuantities);
-
-    if (extraItems.length > 0 && activeBillingOrderIds.length > 0) {
-      const primaryOrderId = nextBillingOrderIds[0] || activeBillingOrderIds[0];
-      const primaryOrder =
-        nextTableOrders.find((order) => order.id === primaryOrderId) ||
-        activeDineInOrders.find((order) => order.id === primaryOrderId);
-
-      if (primaryOrder) {
-        const keptItems = nextTableOrders.find((order) => order.id === primaryOrderId)?.items || [];
-        const mergedItems = mergeExtraItemsIntoOrderItems(keptItems, extraItems);
-        const mergedSubtotal = getOrderItemsTotal(mergedItems);
-        const mergedTax = calculateTaxAmount(mergedSubtotal, taxRate, taxIncluded);
-        const mergedTotal = mergedSubtotal + (taxIncluded ? 0 : mergedTax);
-        const mergedOrder = {
-          ...primaryOrder,
-          items: mergedItems,
-          total: mergedTotal,
-          status: primaryOrder.status === 'cancelled' ? 'pending' : primaryOrder.status,
-        } as DineInOrder;
-
-        nextTableOrders = [
-          mergedOrder,
-          ...nextTableOrders.filter((order) => order.id !== primaryOrder.id),
-        ];
-        if (!nextBillingOrderIds.includes(primaryOrder.id)) {
-          nextBillingOrderIds.unshift(primaryOrder.id);
-        }
-        extraItems.length = 0;
-      }
-    }
-
-    const nextBaseCart = mergeOrdersToCart(nextTableOrders);
-
+    let baseline = previous;
+    tableCartSyncInFlightRef.current = true;
+    dineInMutationVersionRef.current++;
+    setTableCartSaving(true);
     try {
-      tableCartSyncInFlightRef.current = true;
-      dineInMutationVersionRef.current += 1;
-      setTableCartSaving(true);
-      setCart(nextCart);
-      applyOptimisticTableCart(nextCart, activeSelectedTableNumber, activeBillingOrderIds);
-      setDineInOrders((current) =>
-        current
-          .map((order) => {
-            const updated = [...nextTableOrders, ...activeBillingOrderIds
-              .filter((orderId) => !nextBillingOrderIds.includes(orderId))
-              .map((orderId) => ({ id: orderId, status: 'cancelled' } as DineInOrder))]
-              .find((item) => item.id === order.id);
-            return updated ? { ...order, ...updated } : order;
-          })
-          .filter((order) => !activeBillingOrderIds.includes(order.id) || nextBillingOrderIds.includes(order.id))
-      );
-      setBillingOrderIds(nextBillingOrderIds);
-      setLoadedTableBaseCart(nextBaseCart);
-      setIncomingOrders((orders) => orders.filter((order) => !activeBillingOrderIds.includes(order.id)));
-
-      const csrfToken = await getFreshCSRFToken();
-      for (const orderId of activeBillingOrderIds) {
-        if (tableCartSyncVersionRef.current !== tableSyncVersion) return;
-
-        const updatedOrder = nextTableOrders.find((order) => order.id === orderId);
-        const originalOrder = activeDineInOrders.find((order) => order.id === orderId);
-        if (!originalOrder) continue;
-
-        const nextItems = updatedOrder?.items || [];
-        const nextSubtotal = getOrderItemsTotal(nextItems);
-        const nextTax = calculateTaxAmount(nextSubtotal, taxRate, taxIncluded);
-        const nextTotal = nextSubtotal + (taxIncluded ? 0 : nextTax);
-        const isEmptyOrder = nextItems.length === 0;
-
-        const response = await fetch(`/api/orders/${orderId}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json', 'x-csrf-token': csrfToken },
-          credentials: 'include',
-          body: JSON.stringify({
-            tenantId,
-            items: nextItems,
-            subtotal: nextSubtotal,
-            tax: nextTax,
-            delivery_fee: 0,
-            total: nextTotal,
-            status: isEmptyOrder ? 'cancelled' : originalOrder.status,
-            cancel_reason: isEmptyOrder ? `Mesa ${activeSelectedTableNumber}: productos quitados desde TPV` : undefined,
-            edit_reason: `Mesa ${activeSelectedTableNumber}: cuenta actualizada desde carrito TPV`,
-            table_cart_edit: true,
-          }),
-        });
-
-        if (tableCartSyncVersionRef.current !== tableSyncVersion) return;
-
-        if (!response.ok) {
-          const errorData = await response.json().catch(() => ({}));
-          throw new Error(errorData.error || 'No se pudo guardar la mesa');
-        }
-      }
-
-      rememberLocallyClosedDineInOrders(
-        activeBillingOrderIds.filter((orderId) => !nextBillingOrderIds.includes(orderId))
-      );
-
-      if (extraItems.length > 0) {
-        if (tableCartSyncVersionRef.current !== tableSyncVersion) return;
-
-        if (!activeSelectedTableNumber) {
-          throw new Error('Selecciona la mesa para agregar productos');
-        }
-
-        const tableNumber = activeSelectedTableNumber;
-        const extraSubtotal = extraItems.reduce(
-          (sum, item) => sum + Number(item.price || 0) * Number(item.quantity || 0),
-          0
-        );
-        const optimisticOrderId = `optimistic-table-extra-${Date.now()}`;
-        const formattedItems = extraItems.map((item) => ({
-          menu_item_id: item.is_manual ? null : item.menu_item_id,
-          is_manual: item.is_manual === true,
-          name: item.name,
-          price: item.price,
-          qty: item.quantity,
-          notes: item.notes || null,
-        }));
-        const optimisticOrder: DineInOrder = {
-          id: optimisticOrderId,
-          order_number: `Mesa ${tableNumber}`,
-          table_number: tableNumber,
-          waiter_name: DEFAULT_POS_WAITER_NAME,
-          notes: 'Comanda enviada desde TPV',
-          total: extraSubtotal,
-          payment_status: 'pending',
-          status: 'pending',
-          created_at: new Date().toISOString(),
-          items: formattedItems,
-        };
-
-        mutedDineInOrderIdsRef.current.add(optimisticOrderId);
-        mutedDineInTablesUntilRef.current.set(tableNumber, Date.now() + POS_DINE_IN_MUTE_MS);
-        knownDineInOrderIds.current.add(optimisticOrderId);
-        const liveOptimisticOrderId = optimisticTableOrderIdsRef.current.get(tableNumber);
-        setDineInOrders((current) => [
-          optimisticOrder,
-          ...current.filter((order) => order.id !== liveOptimisticOrderId),
-        ]);
-
-        const response = await fetch('/api/orders', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-csrf-token': csrfToken },
-          credentials: 'include',
-          body: JSON.stringify({
-            tenantId,
-            tenantSlug: tenantSlug || null,
-            customerInfo: {
-              name: `Mesa ${tableNumber}`,
-              email: null,
-              phone: null,
-            },
-            items: formattedItems,
-            deliveryType: 'dine-in',
-            deliveryAddress: null,
-            waiterName: DEFAULT_POS_WAITER_NAME,
-            tableNumber,
-            notes: 'Comanda enviada desde TPV',
-            source: 'pos',
-          }),
-        });
-
-        if (tableCartSyncVersionRef.current !== tableSyncVersion) return;
-
-        if (!response.ok) {
-          mutedDineInOrderIdsRef.current.delete(optimisticOrderId);
-          const errorData = await response.json().catch(() => ({}));
-          throw new Error(errorData.error || 'No se pudo agregar productos a la mesa');
-        }
-
-        const savedOrder = await response.json().catch(() => null);
-        if (savedOrder?.orderId) {
-          if (liveOptimisticOrderId) {
-            optimisticTableOrderIdsRef.current.delete(tableNumber);
-            mutedDineInOrderIdsRef.current.delete(liveOptimisticOrderId);
-          }
-          mutedDineInOrderIdsRef.current.delete(optimisticOrderId);
-          mutedDineInOrderIdsRef.current.add(savedOrder.orderId);
-          mutedDineInTablesUntilRef.current.set(tableNumber, Date.now() + POS_DINE_IN_MUTE_MS);
-          knownDineInOrderIds.current.add(savedOrder.orderId);
-          setDineInOrders((current) => reconcileSavedDineInOrder(
-            current,
-            [optimisticOrderId, liveOptimisticOrderId],
-            savedOrder.orderId,
-            savedOrder.orderNumber,
-          ));
-          if (!nextBillingOrderIds.includes(savedOrder.orderId)) {
-            nextBillingOrderIds.push(savedOrder.orderId);
-          }
-        }
-      }
-
-      if (tableCartSyncVersionRef.current !== tableSyncVersion) return;
-
-      // A fast final X can remove an order from optimistic UI state while the
-      // previous PATCH is still running. The next write must use this confirmed
-      // account baseline, not the now-empty display, or it will skip the PATCH.
-      queuedSyncSource = {
-        cart: cloneCartItems(nextCart),
-        dineInOrders: [...nextTableOrders, ...activeDineInOrders.filter(order => !activeBillingOrderIds.includes(order.id))],
-        billingOrderIds: [...nextBillingOrderIds],
-        loadedTableBaseCart: cloneCartItems(nextCart),
-        selectedTableNumber: activeSelectedTableNumber,
-      };
-      rememberLocallyClosedDineInOrders(activeBillingOrderIds.filter(id => !nextBillingOrderIds.includes(id)));
-      if (successMessage) {
-        setToast({ message: successMessage, type: 'success' });
-      }
-      if (nextBillingOrderIds.length === 0 && nextCart.length === 0) {
-        setCart([]);
-        setLoadedTableBaseCart(null);
-        setSelectedTableId(null);
-        setSelectedTableNumber(null);
-        setSelectedStaffId(null);
-        setSelectedStaffName('');
-        setBillingOrderIds([]);
-        setPosMode('simple');
-      } else {
-        setBillingOrderIds(nextBillingOrderIds);
-        setLoadedTableBaseCart(cloneCartItems(nextCart));
-      }
-      void fetchDineInOrders();
-      void fetchIncomingOrders();
-    } catch (error) {
-      if (tableCartSyncVersionRef.current !== tableSyncVersion) return;
-
-      setCart(previousCart);
-      setDineInOrders(previousDineInOrders);
-      setBillingOrderIds(previousBillingOrderIds);
-      setLoadedTableBaseCart(previousLoadedTableBaseCart);
-      setToast({
-        message: error instanceof Error ? error.message : 'No se pudo guardar la mesa',
-        type: 'error',
+      const originals = previous.billingOrderIds.map(id => previous.dineInOrders.find(order => order.id === id));
+      if (originals.some(order => !order)) throw Error('No se encontró la cuenta completa. Recarga la mesa antes de modificarla.');
+      const desired = projectTableCart(originals as LocalTableOrder[], nextCart, items => {
+        const subtotal = getOrderItemsTotal(items);
+        const tax = calculateTaxAmount(subtotal, taxRate, taxIncluded);
+        return { subtotal, tax, total: subtotal + (taxIncluded ? 0 : tax) };
       });
+      const state = await saveLocalTableEdits(tenantId, originals as LocalTableOrder[], desired);
+      // The write is durable even if the cashier switched accounts meanwhile.
+      if (version !== tableCartSyncVersionRef.current) return;
+      const ids = desired.filter(order => order.items.length).map(order => state.aliases[order.id] || order.id);
+      applyLocalTableState(state);
+      baseline = {
+        cart: cloneCartItems(nextCart), dineInOrders: state.orders as DineInOrder[], billingOrderIds: ids,
+        loadedTableBaseCart: cloneCartItems(nextCart), selectedTableNumber: previous.selectedTableNumber,
+      };
+      latestTableSyncStateRef.current = baseline;
+      if (!pendingTableCartSyncRef.current) setCart(nextCart);
+      setBillingOrderIds(ids);
+      setLoadedTableBaseCart(cloneCartItems(nextCart));
+      if (!ids.length && !nextCart.length) {
+        setSelectedTableId(null); setSelectedTableNumber(null);
+        setSelectedStaffId(null); setSelectedStaffName('');
+        setLoadedTableBaseCart(null); setPosMode('simple');
+      }
+      if (successMessage) setToast({ message: successMessage, type: 'success' });
+      await refreshOfflinePendingCount();
+    } catch (error) {
+      if (version === tableCartSyncVersionRef.current) {
+        setCart(previous.cart);
+        setToast({ message: error instanceof Error ? error.message : 'No se pudo guardar la mesa en este TPV. El carrito se conserva.', type: 'error' });
+      }
     } finally {
       tableCartSyncInFlightRef.current = false;
-      dineInMutationVersionRef.current += 1;
-      const pendingSync = pendingTableCartSyncRef.current;
-      if (pendingSync && pendingSync.version === tableCartSyncVersionRef.current) {
-        pendingTableCartSyncRef.current = null;
-        window.setTimeout(() => {
-          if (tableCartSyncVersionRef.current !== pendingSync.version) return;
-          void syncLoadedTableCart(pendingSync.nextCart, pendingSync.successMessage, queuedSyncSource);
-        }, 0);
+      dineInMutationVersionRef.current++;
+      const pending = pendingTableCartSyncRef.current;
+      pendingTableCartSyncRef.current = null;
+      if (pending && pending.version === tableCartSyncVersionRef.current) {
+        void syncLoadedTableCart(pending.nextCart, pending.successMessage, baseline);
       } else {
-        pendingTableCartSyncRef.current = null;
         setTableCartSaving(false);
-        void fetchDineInOrders({ notify: false });
+        if (navigator.onLine) void syncOfflineSales(false);
       }
     }
   }
@@ -3508,6 +3315,7 @@ export function POSTerminal({
   }
 
   function resetCurrentCartForNextCustomer() {
+    cartDraftIdRef.current = createLocalTableDraftId();
     setCartRecoveryRequired(false);
     invalidatePendingCartSync();
     invalidatePendingTableCartSync();
@@ -3548,6 +3356,7 @@ export function POSTerminal({
   }
 
   function clearDraftCartForTableSwitch() {
+    cartDraftIdRef.current = createLocalTableDraftId();
     invalidatePendingTableCartSync();
     setCart([]);
     setDiscount(0);
@@ -4058,169 +3867,47 @@ export function POSTerminal({
   }
 
   async function handleSendCartToTable(target?: { tableNumber?: number | null; items?: CartItem[] }) {
-    if (sendToTableInFlightRef.current) return;
-
-    const itemsToSend = target?.items ? cloneCartItems(target.items) : cloneCartItems(cart);
-    const targetTableNumber = target?.tableNumber ?? selectedTableNumber;
-    if (itemsToSend.length === 0) {
-      setToast({ message: 'Agrega productos antes de enviar a mesa', type: 'error' });
+    if (sendToTableInFlightRef.current || cartRecoveryRequired) return;
+    const items = cloneCartItems(target?.items || cart);
+    const tableNumber = target?.tableNumber ?? selectedTableNumber;
+    if (!items.length || !tableNumber) {
+      setToast({ message: !items.length ? 'Agrega productos antes de enviar a mesa' : 'Selecciona una mesa', type: 'error' });
       return;
     }
-
-    if (!targetTableNumber) {
-      setToast({ message: 'Selecciona una mesa para enviar la comanda', type: 'error' });
-      return;
-    }
-
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      setToast({ message: 'Para enviar productos a mesa necesitas internet', type: 'error' });
-      return;
-    }
-
-    const tableNumber = targetTableNumber;
-    const waiterName = DEFAULT_POS_WAITER_NAME;
-    const optimisticOrderId = `optimistic-table-${Date.now()}`;
-    const previousCart = cart;
-    const previousTableId = selectedTableId;
-    const previousTableNumber = selectedTableNumber;
-    const previousStaffId = selectedStaffId;
-    const previousStaffName = selectedStaffName;
-    const previousBillingOrderIds = billingOrderIds;
-    const previousLoadedTableBaseCart = loadedTableBaseCart ? cloneCartItems(loadedTableBaseCart) : null;
-    const previousPosMode = posMode;
-    const previousDiscount = discount;
-    const previousDiscountCode = discountCode;
-    const previousTip = tip;
-    const previousPaymentMethod = paymentMethod;
-    const orderSubtotal = itemsToSend.reduce((sum, item) => sum + Number(item.price || 0) * Number(item.quantity || 0), 0);
-    const formattedItems = itemsToSend.map(item => ({
-      menu_item_id: item.is_manual ? null : item.menu_item_id,
-      is_manual: item.is_manual === true,
-      name: item.name,
-      price: item.price,
-      qty: item.quantity,
-      notes: item.notes || null,
-    }));
-    const optimisticOrder: DineInOrder = {
-      id: optimisticOrderId,
-      order_number: `Mesa ${tableNumber}`,
-      table_number: tableNumber,
-      waiter_name: waiterName || null,
-      total: orderSubtotal,
-      payment_status: 'pending',
-      status: 'pending',
-      created_at: new Date().toISOString(),
-      items: formattedItems,
-    };
-
+    sendToTableInFlightRef.current = true;
+    setSendingToTable(true);
+    dineInMutationVersionRef.current++;
     try {
-      sendToTableInFlightRef.current = true;
-      dineInMutationVersionRef.current += 1;
-      setSendingToTable(true);
-      mutedDineInOrderIdsRef.current.add(optimisticOrderId);
+      const draftId = cartDraftIdRef.current || (cartDraftIdRef.current = createLocalTableDraftId());
+      // Persist the source identity before transferring ownership to the journal.
+      // A crash between commit and clearing the cart cannot send this draft twice.
+      localStorage.setItem(`pos-cart-state-${tenantId}`, encodePOSCartState({
+        draftId, items: cart, discount, discountCode, paymentMethod, posMode,
+        selectedStaffId, selectedStaffName, selectedTableId, selectedTableNumber,
+        billingOrderIds, loadedOrderId: loadedOrderId || undefined, tip, taxRate, taxIncluded,
+      }));
+      const subtotal = getOrderItemsTotal(formatCartItemsForOrder(items));
+      const tax = calculateTaxAmount(subtotal, taxRate, taxIncluded);
+      const state = await saveLocalTableOrder(tenantId, {
+        id: 'local-table:' + draftId, order_number: `Mesa ${tableNumber}`, table_number: tableNumber,
+        waiter_name: DEFAULT_POS_WAITER_NAME, items: formatCartItemsForOrder(items),
+        subtotal, tax, total: subtotal + (taxIncluded ? 0 : tax),
+        payment_status: 'pending', status: 'pending', created_at: new Date().toISOString(),
+      }, draftId);
+      applyLocalTableState(state);
       mutedDineInTablesUntilRef.current.set(tableNumber, Date.now() + POS_DINE_IN_MUTE_MS);
-      knownDineInOrderIds.current.add(optimisticOrderId);
-      setDineInOrders(current => [optimisticOrder, ...current]);
-      setToast({ message: `Enviando a Mesa ${tableNumber}...`, type: 'success' });
-      invalidatePendingCartSync();
-      invalidatePendingTableCartSync();
-      setCart([]);
-      setDiscount(0);
-      setDiscountCode('');
-      setTip(0);
-      setPaymentMethod('cash');
-      setSelectedTableId(null);
-      setSelectedTableNumber(null);
-      setSelectedStaffId(null);
-      setSelectedStaffName('');
-      setBillingOrderIds([]);
-      setLoadedTableBaseCart(null);
-      setLoadedOrderId(null);
-      setLoadedOrderContext(null);
-      setLoadedOrderIds([]);
-      setPosMode('simple');
-
-      if (typeof window !== 'undefined') {
-        localStorage.removeItem(`pos-cart-state-${tenantId}`);
-        localStorage.removeItem(`pos-cart-${tenantId}`);
-        localStorage.removeItem(`pos-discount-${tenantId}`);
-        localStorage.removeItem(`pos-discount-code-${tenantId}`);
-      }
-
-      const csrfToken = await getFreshCSRFToken();
-
-      const response = await fetch('/api/orders', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-csrf-token': csrfToken },
-        credentials: 'include',
-        body: JSON.stringify({
-          tenantId,
-          tenantSlug: tenantSlug || null,
-          customerInfo: {
-            name: `Mesa ${tableNumber}`,
-            email: null,
-            phone: 'N/A',
-          },
-          items: formattedItems,
-          paymentMethod: null,
-          deliveryType: 'dine-in',
-          deliveryAddress: null,
-          waiterName: waiterName || null,
-          tableNumber,
-          notes: 'Comanda enviada desde TPV',
-          source: 'pos',
-        }),
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        throw new Error(errorData.error || 'No se pudo enviar la comanda');
-      }
-
-      const savedOrder = await response.json().catch(() => null);
-      if (savedOrder?.orderId) {
-        mutedDineInOrderIdsRef.current.delete(optimisticOrderId);
-        mutedDineInOrderIdsRef.current.add(savedOrder.orderId);
-        mutedDineInTablesUntilRef.current.set(tableNumber, Date.now() + POS_DINE_IN_MUTE_MS);
-        setDineInOrders((current) => reconcileSavedDineInOrder(
-          current,
-          [optimisticOrderId],
-          savedOrder.orderId,
-          savedOrder.orderNumber,
-        ));
-        knownDineInOrderIds.current.add(savedOrder.orderId);
-      }
-
-      setToast({ message: `Productos enviados a Mesa ${tableNumber}`, type: 'success' });
-      void enqueueCartRemoteSync(() => abandonCart(tenantId, cartClient)).catch((cartError) => {
-        console.warn('POS cart cleanup after table send failed:', cartError);
-      });
+      resetCurrentCartForNextCustomer();
+      localStorage.setItem(`pos-cart-cleared-${tenantId}`, String(Date.now()));
+      localStorage.removeItem(`pos-cart-state-${tenantId}`);
+      setToast({ message: `Mesa ${tableNumber} guardada en este TPV. Se sincronizará al tener conexión.`, type: 'success' });
+      await refreshOfflinePendingCount();
     } catch (error) {
-      console.error('Error sending table order:', error);
-      mutedDineInOrderIdsRef.current.delete(optimisticOrderId);
-      mutedDineInTablesUntilRef.current.delete(tableNumber);
-      setDineInOrders(current => current.filter(order => order.id !== optimisticOrderId));
-      setCart(previousCart);
-      setDiscount(previousDiscount);
-      setDiscountCode(previousDiscountCode);
-      setTip(previousTip);
-      setPaymentMethod(previousPaymentMethod);
-      setSelectedTableId(previousTableId);
-      setSelectedTableNumber(previousTableNumber);
-      setSelectedStaffId(previousStaffId);
-      setSelectedStaffName(previousStaffName);
-      setBillingOrderIds(previousBillingOrderIds);
-      setLoadedTableBaseCart(previousLoadedTableBaseCart);
-      setPosMode(previousPosMode || 'table');
-      setToast({
-        message: 'Error al enviar a mesa: ' + (error instanceof Error ? error.message : 'Error desconocido'),
-        type: 'error',
-      });
+      setToast({ message: error instanceof Error ? error.message : 'No se pudo guardar la mesa. El carrito se conserva.', type: 'error' });
     } finally {
       setSendingToTable(false);
       sendToTableInFlightRef.current = false;
-      dineInMutationVersionRef.current += 1;
-      void fetchDineInOrders({ notify: false });
+      dineInMutationVersionRef.current++;
+      if (navigator.onLine) void syncOfflineSales(false);
     }
   }
 
@@ -4236,6 +3923,11 @@ export function POSTerminal({
 
     try {
       setProcessingPayment(true);
+      if (billingOrderIds.length && await hasPendingTableEdits(tenantId, billingOrderIds)) {
+        await syncOfflineSales(true);
+        setToast({ message: 'Confirma que la mesa esté sincronizada y vuelve a pulsar Pagar. La cuenta se conserva.', type: 'error' });
+        return;
+      }
       let receiptOrderId: string | null = null;
       let receiptOrderNumber: string | null = null;
       let receiptTimestamp = new Date().toISOString();
@@ -4458,7 +4150,7 @@ export function POSTerminal({
         setBillingOrderIds(remainingBillingOrderIds);
         setSplitBillMode(false);
         setSplitSelections({});
-        rememberLocallyClosedDineInOrders(closedSplitOrderIds);
+        await rememberLocallyClosedDineInOrders(closedSplitOrderIds);
         keepSplitTableOpen = nextTableOrders.length > 0;
         splitRemainingOrders = nextTableOrders;
         void fetchDineInOrders();
@@ -4520,7 +4212,7 @@ export function POSTerminal({
             throw new Error(errorData.error || 'No se pudo marcar la mesa como pagada');
           }
         }
-        rememberLocallyClosedDineInOrders(paidTableOrderIds);
+        await rememberLocallyClosedDineInOrders(paidTableOrderIds);
         if (selectedTableNumber) {
           optimisticTableOrderIdsRef.current.delete(selectedTableNumber);
         }
@@ -5092,10 +4784,10 @@ export function POSTerminal({
         ? `${offlinePendingCount} pendiente${offlinePendingCount > 1 ? 's' : ''}`
         : 'Sincronizado';
   const syncStatusTitle = !isOnline
-    ? 'Reintentar conexion. Las ventas locales se conservan en este dispositivo.'
+    ? 'Reintentar conexión. Las ventas y mesas locales se conservan en este dispositivo.'
     : offlinePendingCount > 0
-      ? 'Hay ventas locales pendientes de sincronizar'
-      : 'Todas las ventas locales estan sincronizadas';
+      ? 'Hay cambios locales pendientes de sincronizar'
+      : 'Todos los cambios locales están sincronizados';
 
   const openProductSearch = useCallback(() => {
     setQuickActionsOpen(false);
@@ -5247,6 +4939,14 @@ export function POSTerminal({
           ? 'h-[100dvh] max-h-[100dvh] w-full overflow-hidden bg-[#020617]'
           : 'min-h-[100dvh]'
     } text-white flex flex-col`}>
+      {tableSyncWarning && <details role="alert" className="fixed inset-x-4 top-4 z-[200] max-h-[60vh] overflow-auto rounded-xl bg-amber-100 p-3 text-sm font-bold text-amber-950">
+        <summary>{tableSyncWarning} Pulsa para revisar la copia local.</summary>
+        <p>No borres los datos del navegador. Estas copias no se cobran ni se sobrescriben automáticamente.</p>
+        {tableConflicts.map(({order}, index) => <div key={index} className="mt-2 border-t border-amber-900/20 pt-2">
+          <p>Mesa {order.table_number} · {formatPriceWithCurrency(order.total, currencyInfo.code, currencyInfo.locale)}</p>
+          {order.items.map((item, line) => <p key={line}>{item.qty ?? item.quantity ?? 1} × {item.name} · {formatPriceWithCurrency(item.price, currencyInfo.code, currencyInfo.locale)}</p>)}
+        </div>)}
+      </details>}
       {cartAuthRequired && <div role="alert" className="shrink-0 bg-amber-950 px-3 py-2 text-sm text-amber-100">Confirma tu PIN para sincronizar el carrito. Tu cuenta se conserva en este equipo. <a className="font-bold underline" href={`/${tenantSlug || tenantId}/acceso/login/cajero`}>Confirmar PIN</a></div>}
       {/* Compact Header - Logo and Controls - TPV Header with Eccofood Brand */}
       {isFullscreen && !compactPOSLayout && (
@@ -5277,7 +4977,7 @@ export function POSTerminal({
               disabled={syncingOffline}
               className={`pos-action-ghost ${!isOnline ? 'border-amber-300/45 bg-amber-300/12 text-amber-100' : offlinePendingCount > 0 ? 'border-emerald-300/45 bg-emerald-300/12 text-emerald-100' : ''} disabled:opacity-75`}
               title={syncStatusTitle}
-              aria-label={!isOnline ? 'Reintentar conexion' : 'Sincronizar ventas'}
+              aria-label={!isOnline ? 'Reintentar conexion' : 'Sincronizar cambios'}
             >
               <span
                 className={`h-2.5 w-2.5 rounded-full ${
@@ -5820,7 +5520,7 @@ export function POSTerminal({
                   disabled={syncingOffline}
                   className={`pos-action-ghost ${!isOnline ? 'border-amber-300/45 bg-amber-300/12 text-amber-100' : offlinePendingCount > 0 ? 'border-emerald-300/45 bg-emerald-300/12 text-emerald-100' : ''} disabled:opacity-75`}
                   title={syncStatusTitle}
-                  aria-label={!isOnline ? 'Reintentar conexion' : 'Sincronizar ventas'}
+                  aria-label={!isOnline ? 'Reintentar conexion' : 'Sincronizar cambios'}
                 >
                   <span
                     className={`h-2.5 w-2.5 rounded-full ${
@@ -5922,7 +5622,7 @@ export function POSTerminal({
                   disabled={syncingOffline}
                   className={`pos-action-ghost ${!isOnline ? 'border-amber-300/45 bg-amber-300/12 text-amber-100' : offlinePendingCount > 0 ? 'border-emerald-300/45 bg-emerald-300/12 text-emerald-100' : ''} disabled:opacity-75`}
                   title={syncStatusTitle}
-                  aria-label={!isOnline ? 'Reintentar conexion' : 'Sincronizar ventas'}
+                  aria-label={!isOnline ? 'Reintentar conexion' : 'Sincronizar cambios'}
                 >
                   <span
                     className={`h-2.5 w-2.5 rounded-full ${
@@ -6692,7 +6392,8 @@ export function POSTerminal({
                           return (
                             <button
                               key={zone.id}
-                              onClick={() => {
+                              onClick={() =>
+ {
                                 setPosOrderType('delivery');
                                 if (editingPaidReceipt) {
                                   applyDeliveryZoneToLoadedReceipt(active ? null : zone);
@@ -7030,7 +6731,7 @@ export function POSTerminal({
           offlinePreview={offlineClosingPreview || undefined}
           readOnlyReason={offlineClosingPreview ? 'Datos disponibles en este TPV. El cierre definitivo necesita conexión y sincronización.'
             : !isOnline ? 'Sin conexión: esta es la última consulta cargada. Conecta el TPV antes de guardar el cierre.'
-            : offlinePendingCount > 0 ? 'Hay ventas locales pendientes de sincronizar. Espera a que se sincronicen antes de guardar el cierre.' : undefined}
+            : offlinePendingCount > 0 ? 'Hay cambios locales pendientes de sincronizar. Espera a que se sincronicen antes de guardar el cierre.' : undefined}
         />
       )}
 
