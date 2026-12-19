@@ -37,7 +37,13 @@ Referencia: [Timeouts de Supabase](https://supabase.com/docs/guides/database/pos
 
 ## Verificación y límites
 
-Las primeras comprobaciones posteriores a la migración, a las 11:50 UTC,
+El registro local ya muestra Auth, REST y métricas correctos a las 11:50:17 UTC,
+antes de aplicar la migración a las 11:50:41. Por tanto, la recuperación de esta
+incidencia ya se había producido con el reinicio y calentamiento del servicio;
+no se atribuye al cambio de timeout. El cambio añade margen frente al fallo de
+arranque observado, pero su capacidad para evitar futuras caídas no está probada.
+
+Las comprobaciones posteriores a la migración, a las 11:50 UTC,
 devolvieron 200 en Auth, REST y la comprobación de conexión del TPV. También
 pasaron el acceso y catálogo de ambos negocios, la lectura del corte de caja
 y la comprobación de su esquema de confirmación. Se verificaron los cuatro
