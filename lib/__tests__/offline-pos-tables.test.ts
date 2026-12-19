@@ -132,6 +132,15 @@ describe('durable unpaid table accounts', () => {
     expect((await getLocalTableState('tenant')).pending).toBe(1)
     expect((await getLocalTableState('tenant')).orders).toHaveLength(1)
   })
+  it('does not resurrect a confirmed collection when an older read arrives later', async () => {
+    const original = row('remote')
+    await cacheTableOrders('tenant', [original]); await retireLocalTableOrders('tenant', ['remote'])
+    await cacheTableOrders('tenant', [original])
+    expect((await getLocalTableState('tenant')).orders).toEqual([])
+    await cacheTableOrders('tenant', [])
+    await cacheTableOrders('tenant', [original])
+    expect((await getLocalTableState('tenant')).orders).toEqual([])
+  })
   it('rejects a failed local commit without creating a cloud account or transfer tombstone', async () => {
     m.failStorage = true
     await expect(saveLocalTableOrder('tenant', row(), draftId)).rejects.toThrow('Storage unavailable')

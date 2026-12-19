@@ -12,8 +12,8 @@
 - Sincronización mediante el bucle y la espera progresiva existentes, sin otro polling ni suscripciones. Un envío ambiguo conserva su referencia y su instantánea original; las ediciones posteriores esperan a confirmar ese envío.
 - Bloqueo entre pestañas durante la sincronización cuando Web Locks está disponible. Las transacciones de IndexedDB y la comprobación de la base local rechazan ediciones antiguas de otra pestaña.
 - Los cambios de cuentas existentes comprueban su contenido y la versión `updated_at`; el PATCH compara esa versión también en la escritura. Un cambio o cobro desde otro dispositivo conserva la copia local para revisión, sin sobrescribirlo.
-- Las copias de cuentas cobradas se retiran del listado local para evitar que reaparezcan. No se borra el registro de ventas del servidor.
-- Los contadores indican cambios pendientes: las comandas sin cobrar no se añaden a la cola de ventas pagadas ni al importe del corte.
+- Las copias de cuentas cobradas se retiran del listado local con una marca persistente que una lectura antigua no puede reactivar. No se borra el registro de ventas del servidor.
+- Los contadores indican cambios pendientes: las comandas sin cobrar no se añaden a la cola de ventas pagadas ni al importe del corte. El bloqueo del cierre por ventas pendientes sigue contando solamente ventas ya cobradas.
 - La creación de una mesa local exige poder comprobar su referencia idempotente. No utiliza el fallback antiguo que insertaba sin esa referencia. Las solicitudes interrumpidas liberan el bloqueo en memoria.
 
 ## Verificación

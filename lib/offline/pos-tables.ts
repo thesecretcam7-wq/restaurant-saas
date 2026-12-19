@@ -11,7 +11,7 @@ export type LocalTableOrder = {
   subtotal?: number; tax?: number; local_pending?: boolean
 }
 type Attempt = { kind: 'create' | 'edit'; revision: number; desired: LocalTableOrder; base?: LocalTableOrder }
-type Entry = { key: string; desired: LocalTableOrder; remote?: LocalTableOrder; revision: number; dirty: boolean; attempt?: Attempt; local?: boolean; retired?: boolean; blocked?: string; draftId?: string }
+type Entry = { key: string; desired: LocalTableOrder; remote?: LocalTableOrder; revision: number; dirty: boolean; attempt?: Attempt; local?: boolean; retired?: boolean; closed?: boolean; blocked?: string; draftId?: string }
 type Journal = { version: 1; entries: Entry[] }
 const empty = (): Journal => ({ version: 1, entries: [] })
 const copy = <T>(value: T): T => value === undefined ? value : JSON.parse(JSON.stringify(value))
@@ -57,7 +57,7 @@ export async function retireLocalTableOrders(tenantId: string, ids: string[]) {
       if (!ids.some(id => matchesId(entry, id))) continue;
       // Only a confirmed collection/cancellation may retire a clean cache.
       // An unresolved local edit must remain available for review.
-      if (!entry.dirty) entry.retired = true;
+      if (!entry.dirty) { entry.retired = true; entry.closed = true }
     }
   })
 }
@@ -68,10 +68,10 @@ export async function cacheTableOrders(tenantId: string, rows: LocalTableOrder[]
       let e = journal.entries.find(e => matchesId(e, row.id) || (row.offline_client_id && e.key === localPrefix + row.offline_client_id))
       if (!e) { e = { key: row.id, desired: copy(row), remote: copy(row), revision: 0, dirty: false }; journal.entries.push(e) }
       seen.add(e.key)
-      if (!e.dirty) { e.remote = copy(row); e.desired = copy(row); e.retired = false }
+      if (!e.dirty && !e.closed) { e.remote = copy(row); e.desired = copy(row); e.retired = false }
     }
     journal.entries = journal.entries.filter(e => {
-      if (seen.has(e.key) || e.dirty) return true
+      if (seen.has(e.key) || e.dirty || e.closed) return true
       if (e.local) { e.retired = true; return true } // keep transfer/alias tombstones
       return false
     })

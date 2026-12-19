@@ -725,6 +725,7 @@ export function POSTerminal({
   const [cartRecoveryRequired, setCartRecoveryRequired] = useState(false);
   const [isOnline, setIsOnline] = useState(true);
   const [offlinePendingCount, setOfflinePendingCount] = useState(0);
+  const [offlinePendingSalesCount, setOfflinePendingSalesCount] = useState(0);
   const [syncingOffline, setSyncingOffline] = useState(false);
 
   // Receipt state
@@ -1196,6 +1197,7 @@ export function POSTerminal({
   const refreshOfflinePendingCount = useCallback(async () => {
     try {
       const [sales, tables] = await Promise.all([countPendingPOSOrders(tenantId), getLocalTableState(tenantId)]);
+      setOfflinePendingSalesCount(sales);
       setOfflinePendingCount(sales + tables.pending);
     } catch (error) {
       console.error('Error counting offline POS orders:', error);
@@ -1344,6 +1346,7 @@ export function POSTerminal({
     try {
       // Checking an empty queue needs no cloud, security token or catalog read.
       const [salesPending, tablesPending] = await Promise.all([countPendingPOSOrders(tenantId), getLocalTableState(tenantId)]);
+      setOfflinePendingSalesCount(salesPending);
       const remaining = salesPending + tablesPending.pending;
       setOfflinePendingCount(remaining);
       if (remaining === 0) {
@@ -1366,6 +1369,7 @@ export function POSTerminal({
       const tables = await syncLocalTableOrders(tenantId, csrfToken);
       applyLocalTableState(await getLocalTableState(tenantId));
       const sales = salesPending ? await syncOfflinePOSOrders(tenantId, csrfToken) : { synced: 0, remaining: 0, errors: [] };
+      setOfflinePendingSalesCount(sales.remaining);
       const result = { synced: sales.synced + tables.synced, remaining: sales.remaining + tables.remaining, errors: [...tables.errors, ...sales.errors] };
       setOfflinePendingCount(result.remaining);
       success = result.errors.length === 0;
@@ -6731,7 +6735,7 @@ export function POSTerminal({
           offlinePreview={offlineClosingPreview || undefined}
           readOnlyReason={offlineClosingPreview ? 'Datos disponibles en este TPV. El cierre definitivo necesita conexión y sincronización.'
             : !isOnline ? 'Sin conexión: esta es la última consulta cargada. Conecta el TPV antes de guardar el cierre.'
-            : offlinePendingCount > 0 ? 'Hay cambios locales pendientes de sincronizar. Espera a que se sincronicen antes de guardar el cierre.' : undefined}
+            : offlinePendingSalesCount > 0 ? 'Hay ventas locales pendientes de sincronizar. Espera a que se sincronicen antes de guardar el cierre.' : undefined}
         />
       )}
 
